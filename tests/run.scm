@@ -27,6 +27,7 @@
 (define test-files
   '("test-autograd"
     "test-layer"
+    "test-spec"
     "test-optimizer"
     "test-losses"
     "test-training"

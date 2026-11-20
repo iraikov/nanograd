@@ -7,6 +7,8 @@
    
    ;; Layer construction
    make-dense-layer make-sequential make-flatten
+   make-dense-spec dense-spec? make-sequential-spec sequential-spec?
+   dense-forward
    make-conv2d-layer conv2d-layer?
    
    ;; Layer operations
@@ -49,6 +51,7 @@
    blas
    (only cbor write-cbor-file read-cbor-file)
    nanograd-autograd
+   nanograd-spec
    )
 
 
@@ -108,21 +111,16 @@
   ;;; Layer Base Operations
   ;;; ==================================================================
 
-  (define-predicate layer?)
+  ;; layer?, forward, parameters, zero-grad-layer!, layer-name,
+  ;; set-training-mode! and set-eval-mode! are defined in nanograd-spec
+  ;; and re-exported from this module.
   (define-predicate dense-layer?)
   (define-predicate sequential?)
   (define-predicate flatten-layer?)
   
-  (define-operation (forward layer . rest))
-  (define-operation (parameters layer))
-  (define-operation (zero-grad-layer! layer))
   (define-operation (layer-input-size layer))
   (define-operation (layer-output-size layer))
   (define-operation (layer-activation layer))
-  (define-operation (layer-name layer))
-
-  (define-operation (set-training-mode! layer training?))
-  (define-operation (set-eval-mode! layer))
 
   ;; operations for layer serialization
   (define-operation (save-layer layer filepath))
@@ -214,7 +212,9 @@
     "Reconstruct a layer from its serializable representation with dimension checking"
     (let ((layer-type (cdr (assq 'type serializable-repr))))
       (cond
-       ;; Dense Layer Deserialization
+       ;; Dense Layer Deserialization.  The layer is rebuilt as the
+       ;; bound dense spec over the stored tensors; the bias entry is
+       ;; #f for a layer without bias.
        ((eq? layer-type 'dense-layer)
         (let* ((name (cdr (assq 'name serializable-repr)))
                (input-size (cdr (assq 'input-size serializable-repr)))
@@ -223,71 +223,31 @@
                (weights-ser (cdr (assq 'weights serializable-repr)))
                (biases-ser (cdr (assq 'biases serializable-repr)))
                (activation-ser (cdr (assq 'activation serializable-repr)))
-               
-               ;; Deserialize tensors
                (weights (serializable->tensor weights-ser))
-               (biases (serializable->tensor biases-ser))
+               (biases (and biases-ser (serializable->tensor biases-ser)))
                (activation (serializable->activation activation-ser))
-               
-               ;; Check dimensions
-               (weight-shape (tensor-shape weights))
-               (bias-shape (tensor-shape biases)))
-          
+               (weight-shape (tensor-shape weights)))
+
           ;; Validate weight dimensions
           (check-dimension-match output-size (car weight-shape)
                                 "Dense layer weight rows")
           (check-dimension-match input-size (cadr weight-shape)
                                 "Dense layer weight columns")
-          
-          ;; Validate bias dimensions
-          (check-dimension-match output-size (car bias-shape)
-                                "Dense layer bias size")
-          
-          ;; Create layer with deserialized tensors
-          (object
-           ;; Type predicates
-           ((layer? self) #t)
-           ((dense-layer? self) #t)
-           
-           ;; Layer info
-           ((layer-name self) name)
-           ((layer-input-size self) input-size)
-           ((layer-output-size self) output-size)
-           ((layer-activation self) activation)
-           
-           ;; Forward pass
-           ((forward self input)
-            (let ((input-shape (tensor-shape input)))
-              (unless (= (car input-shape) input-size)
-                (error 'forward 
-                       (format #f "Input size mismatch: expected ~A, got ~A"
-                               input-size (car input-shape)))))
-            
-            (let* ((linear-output (matmul-op weights input))
-                   (output-with-bias (add linear-output biases)))
-              (activation-forward activation output-with-bias)))
-           
-           ;; Get all parameters
-           ((parameters self)
-            (list weights biases))
-           
-           ;; Zero gradients
-           ((zero-grad-layer! self)
-            (zero-grad! weights)
-            (zero-grad! biases))
 
-           ((layer->serializable self)
-            `((type . dense-layer)
-              (name . ,name)
-              (input-size . ,input-size)
-              (output-size . ,output-size)
-              (dtype . ,dtype)
-              (weights . ,(tensor->serializable weights))
-              (biases . ,(tensor->serializable biases))
-              (activation . ,(activation->serializable activation))))
-           
-           ((save-layer self filepath)
-            (save-layer-to-file self filepath)))))
+          ;; Validate bias dimensions
+          (when biases
+            (check-dimension-match output-size (car (tensor-shape biases))
+                                   "Dense layer bias size"))
+
+          (bind (make-dense-spec input-size output-size
+                                 activation: activation
+                                 use-bias: (and biases #t)
+                                 dtype: dtype
+                                 name: name)
+                (make-vars (if biases
+                               (list (cons 'weight weights) (cons 'bias biases))
+                               (list (cons 'weight weights)))
+                           '()))))
        
        ;; Conv2D Layer Deserialization
        ((eq? layer-type 'conv2d-layer)
@@ -386,52 +346,17 @@
   ;;; Dense (Fully Connected) Layer
   ;;; ==================================================================
 
-  ;; Efficient dense layer that handles both 1D and 2D inputs
-  ;; Uses BLAS GEMM for batch operations
-
-(define (make-dense-layer input-dim output-dim 
-                          #!key 
-                          (activation (make-identity))
-                          (use-bias #t)
-                          (dtype 'f32)
-                          (name "Dense"))
-  "Dense layer supporting both single vectors and batches.
-   
-   Input shapes:
-   1D: (input_dim,) -> output: (output_dim,)
-   2D: (batch_size, input_dim) -> output: (batch_size, output_dim)"
-
-  (let* ((weight-data (with-dtype dtype
-                                  (let ((w (vec (* output-dim input-dim) 0.0)))
-                                    ;; Initialize with small random values
-                                    (do ((i 0 (+ i 1)))
-                                        ((= i (* output-dim input-dim)) w)
-                                      (elt-set! w i 
-                                                (* (sqrt (/ 2.0 input-dim))
-                                                   (- (pseudo-random-real) 0.5)))))))
-         (weight (case dtype
-                   ((f32) (make-tensor32 weight-data (list output-dim input-dim)))
-                   ((f64) (make-tensor64 weight-data (list output-dim input-dim)))))
-       
-         (bias (if use-bias
-                   (case dtype
-                     ((f32) (make-tensor32 (make-f32vector output-dim 0.0)
-                                           (list output-dim)))
-                     ((f64) (make-tensor64 (make-f64vector output-dim 0.0)
-                                           (list output-dim))))
-                   #f)))
-  
-    (object
-     
-     ((layer? self) #t)
-     ((layer-name self) name)
-     ((dense-layer? self) #t)
-
-     ((layer-input-size self) input-dim)
-     ((layer-output-size self) output-dim)
-     ((layer-activation self) activation)
-     
-     ((forward self input)
+  ;; The dense computation, shared by the dense spec and its bound
+  ;; layers.  BIAS is #f for a layer without bias.  1D input (input_dim)
+  ;; gives output (output_dim); 2D input (batch_size, input_dim) gives
+  ;; (batch_size, output_dim), computed with one BLAS GEMM.
+  (define (dense-forward weight bias activation input)
+    "Applies the dense layer with WEIGHT (output_dim, input_dim), BIAS
+     (output_dim) or #f, and ACTIVATION to INPUT."
+    (let* ((weight-shape (tensor-shape weight))
+           (output-dim (car weight-shape))
+           (input-dim (cadr weight-shape))
+           (dtype (tensor-dtype weight)))
       (let* ((input-shape (tensor-shape input))
              (ndim (length input-shape))
              (requires-grad? (or (tensor-requires-grad? input)
@@ -582,36 +507,120 @@
           (else
            (error 'forward 
                   (format #f "Dense layer only supports 1D or 2D inputs, got ~AD"
-                          ndim))))))
+                          ndim)))))))
+
+  (define-predicate dense-spec?)
+
+  (define (make-dense-spec input-dim output-dim
+                           #!key
+                           (activation (make-identity))
+                           (use-bias #t)
+                           (init 'uniform)
+                           (dtype 'f32)
+                           (name 'dense))
+    "Spec of a dense layer y = activation(W x + b).
+
+     Variables: params weight (OUTPUT-DIM, INPUT-DIM) and, when USE-BIAS
+     is true, bias (OUTPUT-DIM), initialized to zero.  INIT selects the
+     weight initialization: 'uniform, sqrt(2/input_dim) (u - 1/2), or
+     'lecun-normal, truncated normal with deviation 1/sqrt(input_dim).
+     The layer is stateless.
+
+     Input shapes:
+     1D: (input_dim,) -> output: (output_dim,)
+     2D: (batch_size, input_dim) -> output: (batch_size, output_dim)"
+    (let ((name (->spec-name name)))
+      (object
+       ((spec? self) #t)
+       ((dense-spec? self) #t)
+       ((spec-name self) name)
+       ((spec-type self) 'dense)
+
+       ((layer-input-size self) input-dim)
+       ((layer-output-size self) output-dim)
+       ((layer-activation self) activation)
+
+       ((layer-init self #!key (rng #f))
+        (make-vars
+         (cons (cons 'weight (init-weight-tensor (list output-dim input-dim)
+                                                 dtype init input-dim rng))
+               (if use-bias
+                   (list (cons 'bias (make-filled-tensor (list output-dim) 0.0 dtype)))
+                   '()))
+         '()))
+
+       ((layer-apply self vars input #!key (training? #f))
+        (let ((params (vars-params vars)))
+          (values (dense-forward (tree-ref params '(weight))
+                                 (and use-bias (tree-ref params '(bias)))
+                                 activation
+                                 input)
+                  (vars-state vars))))
+
+       ((layer-config self)
+        `((type . dense)
+          (name . ,name)
+          (input-dim . ,input-dim)
+          (output-dim . ,output-dim)
+          (activation . ,(activation-name activation))
+          (use-bias . ,use-bias)
+          (init . ,init)
+          (dtype . ,dtype)))
+
+       ;; Bound dense layers also answer dense-layer? and keep the
+       ;; serialization format of nanograd-layer.
+       ((spec-decorate self bound)
+        (object-with-ancestors ((base bound))
+          ((dense-layer? layer) #t)
+          ((layer->serializable layer)
+           (let ((params (vars-params (layer-vars bound))))
+             `((type . dense-layer)
+               (name . ,(symbol->string name))
+               (input-size . ,input-dim)
+               (output-size . ,output-dim)
+               (dtype . ,dtype)
+               (weights . ,(tensor->serializable (tree-ref params '(weight))))
+               (biases . ,(if use-bias
+                              (tensor->serializable (tree-ref params '(bias)))
+                              #f))
+               (activation . ,(activation->serializable activation)))))
+          ((save-layer layer filepath)
+           (save-layer-to-file layer filepath)))))))
+
+  (register-spec-type!
+   'dense
+   (lambda (config)
+     (make-dense-spec (config-ref config 'input-dim)
+                      (config-ref config 'output-dim)
+                      activation: (serializable->activation
+                                   `((name . ,(config-ref config 'activation))))
+                      use-bias: (config-ref config 'use-bias)
+                      init: (config-ref config 'init)
+                      dtype: (config-ref config 'dtype)
+                      name: (config-ref config 'name))))
+
+  (define (make-dense-layer input-dim output-dim 
+                            #!key 
+                            (activation (make-identity))
+                            (use-bias #t)
+                            (init 'uniform)
+                            (rng #f)
+                            (dtype 'f32)
+                            (name "Dense"))
+    "Dense layer supporting both single vectors and batches: the dense
+     spec (make-dense-spec) bound to freshly initialized variables.
+     RNG is a generator from make-rng, or #f for the global generator.
    
-      ((parameters self)
-       (if bias
-           (list weight bias)
-           (list weight)))
-      
-      ((zero-grad-layer! self)
-       (zero-grad! weight)
-       (when bias (zero-grad! bias)))
-
-      ((set-training-mode! self train?)
-       (begin))
-     
-      ((set-eval-mode! self)
-       (begin))
-
-      ((layer->serializable self)
-       `((type . dense-layer)
-         (name . ,name)
-         (input-size . ,input-dim)
-         (output-size . ,output-dim)
-         (dtype . ,dtype)
-         (weights . ,(tensor->serializable weight))
-         (biases . ,(if use-bias (tensor->serializable bias) #f))
-         (activation . ,(activation->serializable activation))))
-     
-      ((save-layer self filepath)
-       (save-layer-to-file self filepath))
-      )))
+     Input shapes:
+     1D: (input_dim,) -> output: (output_dim,)
+     2D: (batch_size, input_dim) -> output: (batch_size, output_dim)"
+    (let ((spec (make-dense-spec input-dim output-dim
+                                 activation: activation
+                                 use-bias: use-bias
+                                 init: init
+                                 dtype: dtype
+                                 name: name)))
+      (bind-init spec rng: rng)))
   
   ;;; ==================================================================
   ;;; Sequential Container (chains layers)
@@ -657,8 +666,59 @@
           (name . ,name)
           (layers . ,(map layer->serializable layer-list))))
        
+       ((set-training-mode! self training?)
+        (for-each (lambda (layer) (set-training-mode! layer training?)) layer-list))
+
+       ((set-eval-mode! self)
+        (for-each set-eval-mode! layer-list))
+
        ((save-layer self filepath)
         (save-layer-to-file self filepath)))))
+
+  (define-predicate sequential-spec?)
+
+  (define (make-sequential-spec specs #!key (name 'sequential))
+    "Spec that applies the child SPECS in order, each to the output of
+     the one before.  The variables of each child are stored under the
+     child's name, so the children must have distinct names.  The new
+     state of every child is threaded through."
+    (let ((name (->spec-name name)))
+      (check-unique-names 'make-sequential-spec (map spec-name specs))
+      (object
+       ((spec? self) #t)
+       ((sequential-spec? self) #t)
+       ((spec-name self) name)
+       ((spec-type self) 'sequential)
+
+       ((layer-input-size self)
+        (if (null? specs) 0 (layer-input-size (car specs))))
+       ((layer-output-size self)
+        (if (null? specs) 0 (layer-output-size (last specs))))
+
+       ((layer-init self #!key (rng #f))
+        (init-children specs rng))
+
+       ((layer-apply self vars input #!key (training? #f))
+        (let loop ((specs specs) (x input) (state (vars-state vars)))
+          (if (null? specs)
+              (values x state)
+              (let-values (((y state) (apply-child (car specs) vars state x training?)))
+                (loop (cdr specs) y state)))))
+
+       ((layer-config self)
+        `((type . sequential)
+          (name . ,name)
+          (children . ,(map layer-config specs))))
+
+       ((spec-decorate self bound)
+        (object-with-ancestors ((base bound))
+          ((sequential? layer) #t))))))
+
+  (register-spec-type!
+   'sequential
+   (lambda (config)
+     (make-sequential-spec (map config->spec (config-ref config 'children))
+                           name: (config-ref config 'name))))
 
 
   (define (make-flatten #!key (name "Flatten"))

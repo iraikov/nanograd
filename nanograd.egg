@@ -9,7 +9,7 @@
 
  ; A list of eggs nanograd depends on.
  (dependencies test srfi-1 srfi-69
-               mathh vector-lib yasos blas cbor array-morphisms)
+               mathh vector-lib yasos blas cbor random-mtzig array-morphisms)
 
  (author "Ivan Raikov")
 
@@ -17,9 +17,12 @@
 
  (components (extension nanograd-autograd (source "autograd.scm")
                         (csc-options "-O3" "-d1"))
-             (extension nanograd-layer (source "layer.scm")
+             (extension nanograd-spec (source "spec.scm")
                         (csc-options "-O3" "-d1")
                         (component-dependencies nanograd-autograd))
+             (extension nanograd-layer (source "layer.scm")
+                        (csc-options "-O3" "-d1")
+                        (component-dependencies nanograd-autograd nanograd-spec))
              (extension nanograd-optimizer (source "optimizer.scm")
                         (csc-options "-O3" "-d1")
                         (component-dependencies nanograd-autograd))
