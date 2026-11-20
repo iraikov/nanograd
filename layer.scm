@@ -516,15 +516,16 @@
                            (activation (make-identity))
                            (use-bias #t)
                            (init 'uniform)
+                           (bias-init 0.0)
                            (dtype 'f32)
                            (name 'dense))
     "Spec of a dense layer y = activation(W x + b).
 
      Variables: params weight (OUTPUT-DIM, INPUT-DIM) and, when USE-BIAS
-     is true, bias (OUTPUT-DIM), initialized to zero.  INIT selects the
-     weight initialization: 'uniform, sqrt(2/input_dim) (u - 1/2), or
-     'lecun-normal, truncated normal with deviation 1/sqrt(input_dim).
-     The layer is stateless.
+     is true, bias (OUTPUT-DIM), with every element BIAS-INIT.  INIT
+     selects the weight initialization: 'uniform, sqrt(2/input_dim)
+     (u - 1/2); 'lecun-normal, truncated normal with deviation
+     1/sqrt(input_dim); or 'zeros.  The layer is stateless.
 
      Input shapes:
      1D: (input_dim,) -> output: (output_dim,)
@@ -545,7 +546,7 @@
          (cons (cons 'weight (init-weight-tensor (list output-dim input-dim)
                                                  dtype init input-dim rng))
                (if use-bias
-                   (list (cons 'bias (make-filled-tensor (list output-dim) 0.0 dtype)))
+                   (list (cons 'bias (make-filled-tensor (list output-dim) bias-init dtype)))
                    '()))
          '()))
 
@@ -565,6 +566,7 @@
           (activation . ,(activation-name activation))
           (use-bias . ,use-bias)
           (init . ,init)
+          (bias-init . ,bias-init)
           (dtype . ,dtype)))
 
        ;; Bound dense layers also answer dense-layer? and keep the
@@ -596,10 +598,11 @@
                                    `((name . ,(config-ref config 'activation))))
                       use-bias: (config-ref config 'use-bias)
                       init: (config-ref config 'init)
+                      bias-init: (config-ref config 'bias-init 0.0)
                       dtype: (config-ref config 'dtype)
                       name: (config-ref config 'name))))
 
-  (define (make-dense-layer input-dim output-dim 
+  (define (make-dense-layer input-dim output-dim
                             #!key 
                             (activation (make-identity))
                             (use-bias #t)

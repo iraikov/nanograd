@@ -418,8 +418,10 @@
        'uniform       sqrt(2 / fan-in) * (u - 1/2), u uniform in [0, 1)
        'lecun-normal  normal with standard deviation 1/sqrt(fan-in),
                       truncated at two standard deviations
+       'zeros         every element 0; draws no random numbers
      RNG is a generator from make-rng, or #f for the global generator."
     (case init
+      ((zeros) (make-filled-tensor shape 0.0 dtype))
       ((uniform)
        (let ((a (sqrt (/ 2.0 fan-in))))
          (make-sampled-tensor shape dtype

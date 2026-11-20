@@ -148,7 +148,20 @@
          (vars (layer-init spec)))
     (test "use-bias #f: weight only" '((weight)) (map car (tree-paths (vars-params vars))))
     (test "bound layer without bias has one parameter" 1
-          (length (parameters (bind spec vars))))))
+          (length (parameters (bind spec vars)))))
+
+  (let* ((spec (make-dense-spec 3 2 init: 'zeros bias-init: -5.0 dtype: 'f64 name: 'head))
+         (vars (layer-init spec rng: (make-rng 1)))
+         (rebuilt (config->spec (layer-config spec))))
+    (test "init 'zeros gives a zero weight" (make-list 6 0.0)
+          (data->list (tree-ref (vars-params vars) '(weight))))
+    (test "bias-init fills the bias" '(-5.0 -5.0)
+          (data->list (tree-ref (vars-params vars) '(bias))))
+    (test "zero weight and bias-init give the bias as output" '(-5.0 -5.0)
+          (let-values (((y s) (layer-apply spec vars (make-input 1 3 dtype: 'f64))))
+            (data->list y)))
+    (test "bias-init survives the configuration round trip" '(-5.0 -5.0)
+          (data->list (tree-ref (vars-params (layer-init rebuilt)) '(bias))))))
 
 (test-group "Seeded Initialization"
   (let* ((spec (make-dense-spec 5 4))
