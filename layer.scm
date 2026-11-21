@@ -504,9 +504,19 @@
                   ;; Apply activation
                   (activation-forward activation output-with-bias))))))
           
+         ;; Case 3: more axes, e.g. (batch, seq_len, input_dim): the
+         ;; layer maps every vector along the last axis, computed as one
+         ;; 2D batch of rows.  reshape shares the data, so no copy is made.
+         ((> ndim 2)
+          (let ((in-dim (last input-shape))
+                (leading (drop-right input-shape 1)))
+            (reshape (dense-forward weight bias activation
+                                    (reshape input (list (apply * leading) in-dim)))
+                     (append leading (list output-dim)))))
+
           (else
-           (error 'forward 
-                  (format #f "Dense layer only supports 1D or 2D inputs, got ~AD"
+           (error 'forward
+                  (format #f "Dense layer needs at least one input axis, got ~AD"
                           ndim)))))))
 
   (define-predicate dense-spec?)
@@ -529,7 +539,8 @@
 
      Input shapes:
      1D: (input_dim,) -> output: (output_dim,)
-     2D: (batch_size, input_dim) -> output: (batch_size, output_dim)"
+     2D: (batch_size, input_dim) -> output: (batch_size, output_dim)
+     nD: (..., input_dim) -> output: (..., output_dim)"
     (let ((name (->spec-name name)))
       (object
        ((spec? self) #t)

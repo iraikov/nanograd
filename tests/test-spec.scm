@@ -354,7 +354,70 @@
                    name: 'mlp)))
       (test-assert "loading into a spec of other shape is an error"
                    (raises? (lambda () (serializable->vars ser other)))))
+
+    (let* ((ser (vars->serializable vars))
+           (template (layer-init spec rng: (make-rng 99)))
+           (vars3 (serializable->vars ser template)))
+      (test "a variables tree serves as the template" (snapshot vars) (snapshot vars3))
+      (test-assert "loading into a template of other shape is an error"
+                   (raises? (lambda ()
+                              (serializable->vars
+                               ser (layer-init (make-sequential-spec
+                                                (list (make-dense-spec 4 6 name: 'hidden)
+                                                      (make-dense-spec 6 2 use-bias: #f
+                                                                       name: 'out))
+                                                name: 'mlp)))))))
     (delete-file* file)))
+
+;;; ==================================================================
+;;; Inputs With a Leading Batch Axis
+;;; ==================================================================
+
+;; A (2, 3, 4) input whose two (3, 4) halves are the examples.
+(define (make-batch-input)
+  (make-base-tensor (list->f64vector (map (lambda (i) (* 0.05 (- (* i i) 11))) (iota 24)))
+                    '(2 3 4) 'f64 #t))
+
+(define (example-of x b)
+  (let ((shape (tensor-shape x)))
+    (reshape (slice-tensor x b 1) (cdr shape))))
+
+(test-group "Rank-3 Inputs"
+  (let* ((spec (make-dense-spec 4 5 init: 'lecun-normal dtype: 'f64 name: 'd))
+         (vars (layer-init spec rng: (make-rng 4)))
+         (x (make-batch-input)))
+    (let-values (((y _) (layer-apply spec vars x)))
+      (test "dense output keeps the leading axes" '(2 3 5) (tensor-shape y))
+      (let-values (((y0 _) (layer-apply spec vars (detach (example-of x 0))))
+                   ((y1 _) (layer-apply spec vars (detach (example-of x 1)))))
+        (test "dense on a batch equals dense on each example"
+              (append (data->list y0) (data->list y1))
+              (data->list y)))
+      ;; The weight gradient of the batch is the sum over the examples.
+      (backward! (sum-tensor y))
+      (let ((w (tree-ref (vars-params vars) '(weight))))
+        (let ((g-total (f64vector->list (tensor-grad w))))
+          (zero-grad! w)
+          (let-values (((y0 _) (layer-apply spec vars (detach (example-of x 0)))))
+            (backward! (sum-tensor y0)))
+          (let-values (((y1 _) (layer-apply spec vars (detach (example-of x 1)))))
+            (backward! (sum-tensor y1)))
+          (test-assert "weight gradient is the sum over examples"
+                       (every (lambda (a b) (< (abs (- a b)) 1e-12))
+                              g-total (f64vector->list (tensor-grad w)))))
+        (test-assert "input gradient has the input shape"
+                     (= 24 (f64vector-length (tensor-grad x)))))))
+
+  (let* ((x (make-batch-input))
+         (w (make-base-tensor (f64vector 1.0 0.5 2.0 -1.0) '(4) 'f64 #f))
+         (y (rmsnorm x w epsilon: 1e-5))
+         (rows (rmsnorm (detach (reshape x '(6 4))) w epsilon: 1e-5)))
+    (test "rmsnorm keeps the shape" '(2 3 4) (tensor-shape y))
+    (test "rmsnorm normalizes each vector of the last axis"
+          (data->list rows) (data->list y))
+    (backward! (sum-tensor (mul y y)))
+    (test-assert "rmsnorm passes a gradient to the input"
+                 (f64vector? (tensor-grad x)))))
 
 (test-group "Dense Serialization Without Bias"
   (let* ((layer (make-dense-layer 3 2 use-bias: #f name: "NoBias"))

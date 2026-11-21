@@ -482,10 +482,13 @@
                   (make-base-tensor data shape dtype (tensor-requires-grad? leaf)))))
             paths))))
 
-  (define (serializable->vars ser spec)
-    "Variables for SPEC from SER, as produced by vars->serializable.
-     The paths, dtypes and shapes must match those of (layer-init SPEC)."
-    (let ((template (layer-init spec)))
+  (define (serializable->vars ser template)
+    "Variables from SER, as produced by vars->serializable, shaped like
+     TEMPLATE: either a spec, whose (layer-init TEMPLATE) gives the
+     expected variables, or a variables tree itself.  The paths, dtypes
+     and shapes must match those of the template; the new tensors keep
+     the template's requires-grad flags."
+    (let ((template (if (vars? template) template (layer-init template))))
       (make-vars (records->tree 'serializable->vars
                                 (cdr (assq 'params ser)) (vars-params template))
                  (records->tree 'serializable->vars

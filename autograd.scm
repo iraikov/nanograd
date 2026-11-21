@@ -2780,7 +2780,8 @@
    
    For 1D input (d_model,): Standard RMSNorm
    For 2D input (batch_size, d_model): RMSNorm applied to each batch element independently
-   
+   For input with more axes (..., d_model): RMSNorm of every vector along the last axis
+
    Formula per element: output[i] = (x[i] / RMS(x)) * weight[i]
    where RMS(x) = sqrt(mean(x^2) + epsilon)"
   
@@ -2993,9 +2994,17 @@
             
             result))))
      
+     ;; Case 3: more axes, e.g. (batch, seq_len, d_model): every
+     ;; vector along the last axis is normalized as a row of a matrix.
+     ((> ndim 2)
+      (let ((d-model (last x-shape)))
+        (reshape (rmsnorm (reshape x (list (quotient (apply * x-shape) d-model) d-model))
+                          weight epsilon: epsilon)
+                 x-shape)))
+
      (else
-      (error 'rmsnorm 
-             (format #f "RMSNorm only supports 1D or 2D inputs, got ~AD" ndim))))))
+      (error 'rmsnorm
+             (format #f "RMSNorm needs at least one axis, got ~AD" ndim))))))
   
   ; Normalized dot product (cosine similarity)
   (define (cosine-similarity a b)
