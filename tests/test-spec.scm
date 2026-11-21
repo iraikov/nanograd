@@ -11,9 +11,11 @@
         (srfi 4)
         test
         yasos
+        (only cbor write-cbor-file)
         nanograd-autograd
         nanograd-spec
-        nanograd-layer)
+        nanograd-layer
+        nanograd-optimizer)
 
 ;;; ==================================================================
 ;;; Test Utilities
@@ -368,6 +370,124 @@
                                                                        name: 'out))
                                                 name: 'mlp)))))))
     (delete-file* file)))
+
+;;; ==================================================================
+;;; Resuming Training From Checkpoints
+;;; ==================================================================
+
+(define (draws rng n)
+  (map (lambda (i) (if (even? i) (rng-uniform rng) (rng-normal rng))) (iota n)))
+
+(define (train-steps! spec vars opt x steps)
+  (do ((k 0 (+ k 1))) ((= k steps))
+    (for-each zero-grad! (tree-leaves (vars-params vars)))
+    (let-values (((y _) (layer-apply spec vars x)))
+      (backward! (sum-tensor y)))
+    (step! opt)))
+
+(define (make-test-mlp)
+  (make-sequential-spec
+   (list (make-dense-spec 4 8 activation: (make-relu) name: 'hidden)
+         (make-dense-spec 8 2 name: 'out))
+   name: 'mlp))
+
+(test-group "Random Generator State"
+  (let ((rng (make-rng 31)))
+    (draws rng 7)
+    (let* ((state (rng-state rng))
+           (expected (draws rng 6)))
+      (test "a generator from the state draws the same numbers"
+            expected (draws (rng-from-state state) 6))
+      (test "the state is a copy: later draws do not change it"
+            expected (draws (rng-from-state state) 6))
+      (let ((file "test-spec-rng.cbor"))
+        (save-checkpoint file (make-dense-spec 2 2) (layer-init (make-dense-spec 2 2))
+                         extra: `((rng . ,state)))
+        (let-values (((spec vars extra) (load-checkpoint file)))
+          (test "the state survives a checkpoint"
+                expected (draws (rng-from-state (cdr (assq 'rng extra))) 6)))
+        (delete-file* file))))
+  (test-assert "rng-state of the global generator is an error"
+               (raises? (lambda () (rng-state #f))))
+  (test-assert "rng-from-state of other data is an error"
+               (raises? (lambda () (rng-from-state '(1 2 3))))))
+
+(test-group "Copying Variables In Place"
+  (let* ((spec (make-test-mlp))
+         (vars1 (layer-init spec rng: (make-rng 1)))
+         (vars2 (layer-init spec rng: (make-rng 2)))
+         (leaves2 (tree-leaves (vars-params vars2))))
+    (test-assert "load-vars! returns its first argument"
+                 (eq? vars2 (load-vars! vars2 (vars->serializable vars1))))
+    (test "load-vars! copies the values" (snapshot vars1) (snapshot vars2))
+    (test-assert "load-vars! keeps the tensor objects"
+                 (every eq? leaves2 (tree-leaves (vars-params vars2))))
+    (test-assert "the copy shares no data with the source"
+                 (not (any eq?
+                           (map tensor-data (tree-leaves (vars-params vars1)))
+                           (map tensor-data leaves2))))
+    (let ((vars3 (layer-init spec rng: (make-rng 3))))
+      (vars-copy! vars2 vars3)
+      (test "vars-copy! copies the values" (snapshot vars3) (snapshot vars2)))
+    (test-assert "tree-copy! with other shapes is an error"
+                 (raises? (lambda ()
+                            (tree-copy! (vars-params vars2)
+                                        (vars-params
+                                         (layer-init (make-sequential-spec
+                                                      (list (make-dense-spec 4 6 name: 'hidden)
+                                                            (make-dense-spec 6 2 name: 'out))
+                                                      name: 'mlp)))))))
+    (test-assert "tree-copy! with other paths is an error"
+                 (raises? (lambda ()
+                            (tree-copy! (vars-params vars2)
+                                        (vars-params
+                                         (layer-init (make-sequential-spec
+                                                      (list (make-dense-spec 4 8 name: 'first)
+                                                            (make-dense-spec 8 2 name: 'out))
+                                                      name: 'mlp)))))))))
+
+(test-group "Checkpoints With Optimizer State"
+  (let* ((spec (make-test-mlp))
+         (x (make-input 3 4))
+         (make-opt (lambda (vars)
+                     (make-adamw (tree-leaves (vars-params vars))
+                                 learning-rate: 0.01 weight-decay: 0.1)))
+         (vars (layer-init spec rng: (make-rng 41)))
+         (opt (make-opt vars))
+         (file "test-spec-train-checkpoint.cbor")
+         (plain "test-spec-plain-checkpoint.cbor"))
+    (train-steps! spec vars opt x 3)
+    (save-checkpoint file spec vars optimizer: opt extra: '((step . 3)))
+    (save-checkpoint plain spec vars)
+    (train-steps! spec vars opt x 2)
+    (let-values (((spec2 vars2 extra) (load-checkpoint file)))
+      (let ((opt2 (make-opt vars2)))
+        (test-assert "load-checkpoint-optimizer! returns the optimizer"
+                     (eq? opt2 (load-checkpoint-optimizer! file opt2)))
+        (test "Adam step count restored" 3 (cdr (assq 'step (optimizer-state opt2))))
+        (train-steps! spec2 vars2 opt2 x 2)
+        (test "resuming equals an uninterrupted run" (snapshot vars) (snapshot vars2))))
+
+    (let ((ckpt (read-checkpoint file)))
+      (test "checkpoint-ref reads an entry" '((step . 3)) (checkpoint-ref ckpt 'extra))
+      (test "checkpoint-ref default" 'none (checkpoint-ref ckpt 'missing 'none))
+      (let-values (((spec3 vars3 extra3) (load-checkpoint ckpt)))
+        (test "load-checkpoint accepts a checkpoint already read"
+              (layer-config spec) (layer-config spec3))))
+
+    (test-assert "a checkpoint saved without optimizer has no optimizer state"
+                 (raises? (lambda ()
+                            (let-values (((s v e) (load-checkpoint plain)))
+                              (load-checkpoint-optimizer! plain (make-opt v))))))
+    (test-assert "reading with another format is an error"
+                 (raises? (lambda () (read-checkpoint file format: 'other-format))))
+    (test-assert "a later version is an error"
+                 (raises? (lambda ()
+                            (write-cbor-file plain '((format . nanograd-spec-checkpoint)
+                                                     (version . 2)))
+                            (read-checkpoint plain))))
+    (delete-file* file)
+    (delete-file* plain)))
 
 ;;; ==================================================================
 ;;; Inputs With a Leading Batch Axis

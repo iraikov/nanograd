@@ -32,7 +32,9 @@
 ;;; here and re-exported by nanograd-layer.
 ;;;
 ;;; Checkpoints store the configuration of a spec together with its
-;;; variables, keyed by path strings such as "block0/token-mix/fc1/weight".
+;;; variables, keyed by path strings such as "block0/token-mix/fc1/weight",
+;;; and optionally the state of an optimizer, so that training can
+;;; continue from them.
 
 (module nanograd-spec
   (
@@ -52,17 +54,19 @@
    ;; Variable trees
    make-vars vars? vars-params vars-state vars-map
    tree-leaf? tree-map tree-leaves tree-paths tree-ref tree-ref/default
-   tree-replace-leaves
+   tree-replace-leaves tree-copy! vars-copy!
    path->string string->path
    child-vars state-update apply-child init-children
 
    ;; Random numbers and parameter initialization
    make-rng rng-uniform rng-normal rng-truncated-normal
+   rng-state rng-from-state
    make-filled-tensor make-sampled-tensor init-weight-tensor
 
    ;; Checkpoints
-   vars->serializable serializable->vars
-   save-checkpoint load-checkpoint
+   vars->serializable serializable->vars load-vars!
+   save-checkpoint load-checkpoint load-checkpoint-optimizer!
+   read-checkpoint checkpoint-ref
    )
 
   (import
@@ -77,6 +81,7 @@
    (prefix random-mtzig mtzig:)
    (only cbor write-cbor-file read-cbor-file)
    nanograd-autograd
+   (only nanograd-optimizer optimizer->serializable restore-optimizer!)
    )
 
   ;;; ==================================================================
@@ -239,6 +244,35 @@
     "The string \"a/b/c\" as the path (a b c)."
     (map string->symbol (string-split s "/")))
 
+  (define (tree-copy! dst src)
+    "Copies the data of each tensor of the tree SRC into the tensor at
+     the same path of the tree DST, in place, and returns DST.  The two
+     trees must have the same paths, and tensors at the same path the
+     same dtype and shape.  Anything holding the tensors of DST, such
+     as an optimizer, sees the new values."
+    (let ((dst-paths (tree-paths dst))
+          (src-paths (tree-paths src)))
+      (unless (equal? (map car dst-paths) (map car src-paths))
+        (error 'tree-copy! "the trees have different paths"
+               (map (lambda (p) (path->string (car p))) dst-paths)
+               (map (lambda (p) (path->string (car p))) src-paths)))
+      (for-each
+       (lambda (d s)
+         (let ((to (cdr d))
+               (from (cdr s)))
+           (unless (eq? (tensor-dtype to) (tensor-dtype from))
+             (error 'tree-copy! "dtype differs at path" (path->string (car d))
+                    (tensor-dtype from) (tensor-dtype to)))
+           (unless (equal? (tensor-shape to) (tensor-shape from))
+             (error 'tree-copy! "shape differs at path" (path->string (car d))
+                    (tensor-shape from) (tensor-shape to)))
+           (case (tensor-dtype to)
+             ((f32) (sblit (tensor-data to) (tensor-data from)))
+             ((f64) (dblit (tensor-data to) (tensor-data from)))
+             (else (error 'tree-copy! "unsupported dtype" (tensor-dtype to))))))
+       dst-paths src-paths)
+      dst))
+
   ;;; Variables: the two collections of a spec.
 
   (define (make-vars params state)
@@ -260,6 +294,13 @@
      cut from the gradient graph."
     (make-vars (tree-map f (vars-params vars))
                (tree-map f (vars-state vars))))
+
+  (define (vars-copy! dst src)
+    "Copies the data of the variables SRC into the variables DST, params
+     and state alike, as tree-copy! does, and returns DST."
+    (tree-copy! (vars-params dst) (vars-params src))
+    (tree-copy! (vars-state dst) (vars-state src))
+    dst)
 
   ;;; Composite specs.  A composite spec stores the variables of each
   ;;; child under the child's name.  Its params tree lists every child,
@@ -367,6 +408,39 @@
   (define (make-rng seed)
     "A new local random generator seeded with the integer SEED."
     (mtzig:init seed))
+
+  ;; A generator's state is a list of SRFI-4 vectors: the Mersenne
+  ;; Twister state (a u32vector) and, after the first normal draw, the
+  ;; ziggurat tables (u32vectors and f64vectors).  CBOR stores these as
+  ;; typed arrays, so a generator can be saved with a checkpoint.
+
+  (define (state-vector? v)
+    (or (u32vector? v) (f64vector? v)))
+
+  (define (copy-state-vector v)
+    (if (u32vector? v)
+        (let* ((n (u32vector-length v))
+               (w (make-u32vector n)))
+          (do ((i 0 (+ i 1))) ((= i n) w)
+            (u32vector-set! w i (u32vector-ref v i))))
+        (dcopy v)))
+
+  (define (rng-state rng)
+    "A copy of the state of the local generator RNG, as data that can
+     be written as CBOR.  Drawing from RNG afterwards does not change
+     the copy."
+    (unless (and (pair? rng) (list? rng) (every state-vector? rng))
+      (error 'rng-state "not a local random generator" rng))
+    (map copy-state-vector rng))
+
+  (define (rng-from-state state)
+    "A new local generator in the state STATE, as returned by
+     rng-state.  It draws the same numbers that the original generator
+     drew after its state was taken."
+    (unless (and (pair? state) (list? state) (u32vector? (car state))
+                 (every state-vector? state))
+      (error 'rng-from-state "not a random generator state" state))
+    (map copy-state-vector state))
 
   (define (rng-uniform rng)
     "A uniform real in [0, 1) from RNG, or from the global generator
@@ -494,37 +568,85 @@
                  (records->tree 'serializable->vars
                                 (cdr (assq 'state ser)) (vars-state template)))))
 
+  (define (load-vars! vars ser)
+    "Copies the variables in SER, as produced by vars->serializable,
+     into the existing variables VARS in place and returns VARS.  The
+     paths, dtypes and shapes must match.  Use this rather than
+     serializable->vars when other objects, such as an optimizer or an
+     averaged copy of the parameters, already hold the tensors of VARS."
+    (vars-copy! vars (serializable->vars ser vars)))
+
+  ;;; A checkpoint file holds one CBOR association list whose format
+  ;;; and version entries say what wrote it.  read-checkpoint checks
+  ;;; them, so that checkpoint formats built on this one (for a model
+  ;;; with its own training state) can share the reading code.
+
   (define spec-checkpoint-format 'nanograd-spec-checkpoint)
   (define spec-checkpoint-version 1)
 
-  (define (save-checkpoint filepath spec vars #!key (extra '()))
+  (define (checkpoint-ref ckpt key #!optional (default #f))
+    "The value stored under KEY in the checkpoint CKPT, as returned by
+     read-checkpoint, or DEFAULT when there is none."
+    (let ((entry (and (list? ckpt) (every pair? ckpt) (assq key ckpt))))
+      (if entry (cdr entry) default)))
+
+  (define (read-checkpoint filepath #!key
+                           (format spec-checkpoint-format)
+                           (version spec-checkpoint-version))
+    "Reads the checkpoint in FILEPATH and returns its contents, an
+     association list.  Its format entry must be the symbol FORMAT, and
+     its version entry an integer from 1 to VERSION."
+    (let ((ckpt (read-cbor-file filepath)))
+      (unless (eq? (checkpoint-ref ckpt 'format) format)
+        (error 'read-checkpoint "not a checkpoint of this format" filepath format))
+      (let ((v (checkpoint-ref ckpt 'version)))
+        (unless (and (fixnum? v) (<= 1 v version))
+          (error 'read-checkpoint "unsupported checkpoint version" filepath v)))
+      ckpt))
+
+  (define (save-checkpoint filepath spec vars #!key (optimizer #f) (extra '()))
     "Writes SPEC's configuration and the variables VARS to FILEPATH as
-     one CBOR data item.  EXTRA is any further CBOR-serializable data
-     to keep with them (for example a step count)."
+     one CBOR data item.  With OPTIMIZER, the optimizer's state is
+     written as well, so that training can continue from the file.
+     EXTRA is any further CBOR-serializable data to keep with them (for
+     example a step count or a random generator state from rng-state)."
     (write-cbor-file filepath
                      `((format . ,spec-checkpoint-format)
                        (version . ,spec-checkpoint-version)
                        (config . ,(layer-config spec))
                        (variables . ,(vars->serializable vars))
+                       (optimizer . ,(and optimizer (optimizer->serializable optimizer)))
                        (extra . ,extra))))
 
-  (define (load-checkpoint filepath)
-    "Reads a checkpoint written by save-checkpoint.  Returns three
-     values: the rebuilt spec, its variables and the extra data.  The
-     spec types in the checkpoint must be registered, which happens
-     when the modules defining them are loaded."
-    (let* ((ckpt (read-cbor-file filepath))
-           (field (lambda (key)
-                    (let ((entry (and (list? ckpt) (every pair? ckpt) (assq key ckpt))))
-                      (and entry (cdr entry))))))
-      (unless (eq? (field 'format) spec-checkpoint-format)
-        (error 'load-checkpoint "not a nanograd spec checkpoint" filepath))
-      (let ((version (field 'version)))
-        (unless (and (fixnum? version) (<= 1 version spec-checkpoint-version))
-          (error 'load-checkpoint "unsupported checkpoint version" filepath version)))
-      (let ((spec (config->spec (field 'config))))
-        (values spec
-                (serializable->vars (field 'variables) spec)
-                (or (field 'extra) '())))))
+  (define (checkpoint-source who source)
+    ;; SOURCE is a file name or a checkpoint already read.
+    (cond ((string? source) (read-checkpoint source))
+          ((checkpoint-ref source 'format) source)
+          (else (error who "not a checkpoint or file name" source))))
+
+  (define (load-checkpoint source)
+    "Reads a checkpoint written by save-checkpoint from SOURCE, a file
+     name or the result of read-checkpoint.  Returns three values: the
+     rebuilt spec, its variables and the extra data.  The spec types
+     in the checkpoint must be registered, which happens when the
+     modules defining them are loaded."
+    (let* ((ckpt (checkpoint-source 'load-checkpoint source))
+           (spec (config->spec (checkpoint-ref ckpt 'config))))
+      (values spec
+              (serializable->vars (checkpoint-ref ckpt 'variables) spec)
+              (or (checkpoint-ref ckpt 'extra) '()))))
+
+  (define (load-checkpoint-optimizer! source opt)
+    "Restores the optimizer OPT from the optimizer state saved in the
+     checkpoint SOURCE, a file name or the result of read-checkpoint.
+     OPT must be of the same kind as the saved optimizer and be built
+     over the loaded parameters, in the order of tree-leaves of their
+     params tree.  Returns OPT."
+    (let* ((ckpt (checkpoint-source 'load-checkpoint-optimizer! source))
+           (saved (checkpoint-ref ckpt 'optimizer)))
+      (unless saved
+        (error 'load-checkpoint-optimizer! "the checkpoint holds no optimizer state"))
+      (restore-optimizer! opt saved)
+      opt))
 
 ) ;; end module

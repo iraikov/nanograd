@@ -791,6 +791,29 @@
             (cdr (assq 'step (optimizer-state opt2))))
       (test "learning rate restored" 0.01 (get-learning-rate opt2)))))
 
+(define (saved-m ser)
+  (f64vector->list (cdr (assq 'm (car (cdr (assq 'buffers ser)))))))
+
+(test-group "Optimizer State - Serializable Form"
+  (let* ((w1 (make-tensor64 (f64vector 1.0 -2.0 0.5) '(3)))
+         (make-opt (lambda (w) (make-adamw (list w) learning-rate: 0.01 weight-decay: 0.5)))
+         (opt1 (make-opt w1))
+         (g (f64vector 0.3 -0.1 0.7)))
+    (run-steps! opt1 w1 g 3)
+    (let* ((ser (optimizer->serializable opt1))
+           (m-saved (saved-m ser))
+           (w2 (make-tensor64 (list->f64vector (f64vector->list (tensor-data w1))) '(3)))
+           (opt2 (make-opt w2)))
+      (run-steps! opt1 w1 g 2)
+      (test "the saved buffers do not follow the live ones" m-saved (saved-m ser))
+      (restore-optimizer! opt2 ser)
+      (run-steps! opt2 w2 g 2)
+      (test "restoring and continuing equals an uninterrupted run"
+            (f64vector->list (tensor-data w1))
+            (f64vector->list (tensor-data w2)))
+      (test-error "restoring from other data is an error"
+                  (restore-optimizer! opt2 '((learning-rate . 0.1)))))))
+
 (test-group "Optimizer State - Mismatches Are Errors"
   (let* ((w (make-tensor64 (f64vector 1.0 2.0) '(2)))
          (adam (make-adam (list w)))

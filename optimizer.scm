@@ -11,6 +11,7 @@
    ;; Optimizer operations
    step! get-learning-rate set-learning-rate!
    optimizer-state optimizer-buffers load-optimizer-state!
+   optimizer->serializable restore-optimizer!
 
    ;; Whole-vector update kernels
    register-optimizer-kernel! optimizer-kernel
@@ -126,6 +127,33 @@
                   (elt-set! dst i (elt-ref src i))))))
           live entry)))
      parameters saved))
+
+  ;; A copy of the buffer vector V, so that a saved optimizer does not
+  ;; change when training continues.
+  (define (copy-buffer v)
+    (cond ((f32vector? v) (scopy v))
+          ((f64vector? v) (dcopy v))
+          (else (error 'optimizer->serializable "unsupported buffer vector" v))))
+
+  (define (optimizer->serializable opt)
+    "The state of the optimizer OPT as an association list that can be
+     written as CBOR: (state . hyperparameters and step count) and
+     (buffers . one association list of buffer vectors per parameter).
+     The buffer vectors are copies of the live ones."
+    `((state . ,(optimizer-state opt))
+      (buffers . ,(map (lambda (entry)
+                         (map (lambda (b) (cons (car b) (copy-buffer (cdr b)))) entry))
+                       (optimizer-buffers opt)))))
+
+  (define (restore-optimizer! opt ser)
+    "Restores the optimizer OPT from SER, as produced by
+     optimizer->serializable for an optimizer of the same kind over
+     parameters of the same shapes."
+    (let ((state (assq 'state ser))
+          (buffers (assq 'buffers ser)))
+      (unless (and state buffers)
+        (error 'restore-optimizer! "not a serialized optimizer" ser))
+      (load-optimizer-state! opt (cdr state) (cdr buffers))))
 
   ;;; ==================================================================
   ;;; SGD (Stochastic Gradient Descent) Optimizer

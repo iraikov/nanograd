@@ -19,7 +19,7 @@
                         (csc-options "-O3" "-d1"))
              (extension nanograd-spec (source "spec.scm")
                         (csc-options "-O3" "-d1")
-                        (component-dependencies nanograd-autograd))
+                        (component-dependencies nanograd-autograd nanograd-optimizer))
              (extension nanograd-layer (source "layer.scm")
                         (csc-options "-O3" "-d1")
                         (component-dependencies nanograd-autograd nanograd-spec))
