@@ -41,7 +41,8 @@
     "test-am-autograd"
     "test-am-layer"
     "test-am-network"
-    "test-am-ssa"))
+    "test-am-ssa"
+    "test-am-function"))
 
 ;; The directory holding this script, so that the suite can be run from
 ;; any working directory.

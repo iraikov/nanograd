@@ -54,6 +54,16 @@
    am-forward/ssa
    am-replay-plan-stats
    am-finalize-context!
+
+   ;; Compiled functions over tensors and variable trees
+   vars->lazy
+   make-am-function
+   am-function?
+   am-function-call
+   am-function-specializations
+   am-function-stats
+   am-function-forget!
+   am-function->op
    am-reset-context!
 
    ;; Buffer utilities
@@ -74,7 +84,10 @@
   ;; collisions with the YASOS operations of the same name from nanograd-autograd.
   (import (prefix array-morphisms-grad am:))
   (import array-morphisms-ssa)
+  (import array-morphisms-function)
+  (import (only (chicken memory) move-memory!))
   (import nanograd-autograd)
+  (import (only nanograd-spec tree-map tree-paths tree-replace-leaves path->string))
   (import nanograd-layer)
   (import (only nanograd-optimizer step!))
 
@@ -1132,29 +1145,32 @@
 
 
   ;; ============================================================
-  ;; SSA-based training step (Approach B)
+  ;; SSA-based training step and forward pass
   ;;
-  ;; First call: builds the morph-variable graph via (forward model x-lt),
-  ;; compiles it to a joint forward+backward SSA program, and caches the result.
-  ;; Every call: updates the input constant for the current batch, realizes the
-  ;; joint program through ctx, applies optimizer, and returns the loss tensor.
-  ;;
-  ;; Uses a single context (no ctx-bwd), eliminating the eager/lazy boundary
-  ;; and fresh-copy overhead present in am-training-step (Approach A).
+  ;; Both are SSA functions (array-morphisms-function) that are
+  ;; evaluated in the caller's context.  The first call for a context
+  ;; builds the model's expression on the call's own arrays (the
+  ;; input, the extra inputs and the parameters are arguments, traced
+  ;; on their arrays so that the layers, which hold their parameters,
+  ;; and the loss procedure, which holds its targets, reach the same
+  ;; program constants) and compiles it; later calls bind this call's
+  ;; arrays and replay the plan.
   ;; ============================================================
 
-  ;; SSA state is keyed on the context object so each ctx gets its own
-  ;; compiled program.  This allows multiple models / batch sizes to
-  ;; coexist in the same session without recompiling on every call.
-  ;; Keyed by morphism-context-id (a gensym), which is GC-stable (interned symbol).
-  ;; Must NOT be keyed on the context object directly: CHICKEN's major GC moves
-  ;; records, invalidating eq?-hash buckets and silently triggering recompilation.
+  ;; The compiled function of each context, keyed by morphism-context-id.
   (define *ssa-state-table*
     (make-hash-table))
-  ; Each value: (list joint-prog param-const-vals input-const-val)
-  ;   joint-prog       -- ssa-program with fwd+bwd bindings
-  ;   param-const-vals -- list of (const-ref cid) for trainable parameters
-  ;   input-const-val  -- (const-ref cid) for the input batch, or #f
+
+  ;; Contexts whose compiled function has been checked after its first
+  ;; call.
+  (define *ssa-checked-table*
+    (make-hash-table))
+
+  (define (indexed-names prefix n)
+    (map (lambda (i) (string->symbol (string-append prefix (number->string i)))) (iota n)))
+
+  (define (lazy-value lt)
+    (am:var-value (lazy-tensor-morph-variable lt)))
 
   (define (am-training-step/ssa ctx optimizer model loss-fn x-lt . extra-inputs)
     "Training step using pre-compiled SSA forward+backward program.
@@ -1170,79 +1186,46 @@
      AND capture it in loss-fn so its SSA constant is found at compile time
      and updated on every replay step."
     (let* ((ctx-id (morphism-context-id ctx))
-           (params (am-parameters model)))
-      (unless (hash-table-ref/default *ssa-state-table* ctx-id #f)
-        (let* ((out-lt            (forward model x-lt))
-               (loss-lt           (loss-fn out-lt))
-               (loss-mv           (lazy-tensor-morph-variable loss-lt))
-               (fwd-prog          (morphism-to-ssa loss-mv))
-               (x-mv              (lazy-tensor-morph-variable x-lt))
-               (x-const-val       (ssa-constant-id fwd-prog (am:var-value x-mv)))
-               (p-vals            (filter-map
-                                    (lambda (p)
-                                      (ssa-constant-id fwd-prog
-                                        (am:var-value (lazy-tensor-morph-variable p))))
-                                    params))
-               (extra-const-vals  (map (lambda (ei)
-                                         (ssa-constant-id fwd-prog
-                                           (am:var-value (lazy-tensor-morph-variable ei))))
-                                       extra-inputs))
-               (loss-val          (ssa-loss-binding-val fwd-prog))
-               (joint             (begin
-                                    ;; Gradients are installed by position, so every
-                                    ;; parameter must appear in the traced program.
-                                    (unless (= (length p-vals) (length params))
-                                      (error 'am-training-step/ssa
-                                             "some model parameters do not reach the loss"
-                                             (length params) (length p-vals)))
-                                    (ssa-vjp fwd-prog p-vals loss-val))))
-          (hash-table-set! *ssa-state-table* ctx-id
-                           (list joint p-vals x-const-val extra-const-vals))))
+           (params (am-parameters model))
+           (p-names (indexed-names "param-" (length params)))
+           (e-names (indexed-names "extra-" (length extra-inputs)))
+           (f (or (hash-table-ref/default *ssa-state-table* ctx-id #f)
+                  (let ((f (make-ssa-function
+                            (lambda (args)
+                              (let* ((x (get-or-make-lazy (cdr (assq 'input args))))
+                                     (loss-lt (loss-fn (forward model x))))
+                                `((loss . ,(lazy-tensor-morph-variable loss-lt)))))
+                            wrt: p-names loss: 'loss context: ctx trace-with-arguments?: #t
+                            name: 'am-training-step/ssa)))
+                    (hash-table-set! *ssa-state-table* ctx-id f)
+                    f))))
+      (let-values (((outputs grads)
+                    (ssa-function-call
+                     f (append `((input . ,(lazy-value x-lt)))
+                               (map (lambda (n e) (cons n (lazy-value e))) e-names extra-inputs)
+                               (map (lambda (n p) (cons n (lazy-value p))) p-names params)))))
+        ;; Every parameter must appear in the traced program; checked
+        ;; after the first call, which compiled it.
+        (unless (hash-table-ref/default *ssa-checked-table* ctx-id #f)
+          (let ((unused (cdr (assq 'unused (car (ssa-function-stats f))))))
+            (when (any (lambda (n) (memq n unused)) p-names)
+              (error 'am-training-step/ssa "some model parameters do not reach the loss"
+                     (length params)
+                     (- (length params) (length (filter (lambda (n) (memq n unused)) p-names))))))
+          (hash-table-set! *ssa-checked-table* ctx-id #t))
+        ;; Install gradients into morph-variables so optimizer can read them
+        (for-each (lambda (p n)
+                    (let ((mv (lazy-tensor-morph-variable p)))
+                      (am:zero-grad! mv)
+                      (am:accumulate-grad! mv (cdr (assq n grads)))))
+                  params p-names)
+        (step! optimizer)
+        (am-zero-grad! model)
+        ;; Return loss as a lazy tensor
+        (get-or-make-lazy (am:make-var (cdr (assq 'loss outputs)) #f)))))
 
-      (let* ((state             (hash-table-ref *ssa-state-table* ctx-id))
-             (joint             (car   state))
-             (p-ids             (cadr  state))
-             (x-const-val       (caddr state))
-             (extra-const-vals  (cadddr state))
-             (x-mv              (lazy-tensor-morph-variable x-lt))
-             (x-concrete        (am:var-value x-mv)))
-        ;; Replace input constant with this step's batch
-        (when x-const-val
-          (hash-table-set! (ssa-program-constants joint)
-                           (ssa-value-id x-const-val)
-                           x-concrete))
-        ;; Replace extra-input constants (e.g. target tensor) with this step's values
-        (for-each (lambda (ecv ei)
-                    (when ecv
-                      (hash-table-set! (ssa-program-constants joint)
-                                       (ssa-value-id ecv)
-                                       (am:var-value (lazy-tensor-morph-variable ei)))))
-                  extra-const-vals extra-inputs)
-         ;; Execute joint forward+backward program
-         (let* ((results   (ssa-realize/ctx ctx joint))
-                (loss-arr  (car results))
-                (grads     (cdr results)))
-           (unless (= (length grads) (length params))
-             (error 'am-training-step/ssa
-                    "some model parameters received no gradient"
-                    (length params) (length grads)))
-           ;; Install gradients into morph-variables so optimizer can read them
-           (for-each (lambda (p g)
-                       (let ((mv (lazy-tensor-morph-variable p)))
-                         (am:zero-grad! mv)
-                         (am:accumulate-grad! mv g)))
-                     params grads)
-           ;; Finalize context after trace run, then reset for next step
-           (unless (eq? (context-mode ctx) 'replay)
-             (am-finalize-context! ctx))
-           (step! optimizer)
-           (am-zero-grad! model)
-           (am-reset-context! ctx)
-           ;; Return loss as a lazy tensor
-           (get-or-make-lazy (am:make-var loss-arr #f))))))
-
-  ;; Forward-only programs compiled by am-forward/ssa, keyed like
-  ;; *ssa-state-table*.  Each value: (list prog input-const-val input-shape).
+  ;; Forward-only functions compiled by am-forward/ssa, keyed like
+  ;; *ssa-state-table*.
   (define *ssa-forward-table*
     (make-hash-table))
 
@@ -1261,37 +1244,347 @@
      Returns the output as a lazy tensor.  Its data lives in ctx's buffer
      pool and is overwritten by the next call with the same ctx, so read it
      (with tensor-data) before calling again."
-    (let* ((ctx-id  (morphism-context-id ctx))
-           (x-mv    (lazy-tensor-morph-variable x-lt))
-           (x-morph (am:var-value x-mv))
-           (x-shape (morph-shape x-morph)))
-      (unless (hash-table-ref/default *ssa-forward-table* ctx-id #f)
-        (let* ((out-lt  (forward model x-lt))
-               (prog    (morphism-to-ssa (lazy-tensor-morph-variable out-lt)))
-               (x-const (ssa-constant-id prog x-morph)))
-          (unless x-const
-            (error 'am-forward/ssa "the model output does not depend on the input"))
-          (hash-table-set! *ssa-forward-table* ctx-id (list prog x-const x-shape))))
-      (let* ((state   (hash-table-ref *ssa-forward-table* ctx-id))
-             (prog    (car state))
-             (x-const (cadr state)))
-        (unless (equal? x-shape (caddr state))
+    (let* ((ctx-id (morphism-context-id ctx))
+           (x-morph (lazy-value x-lt))
+           (f (or (hash-table-ref/default *ssa-forward-table* ctx-id #f)
+                  (let ((f (make-ssa-function
+                            (lambda (args)
+                              (let ((out (forward model (get-or-make-lazy (cdr (assq 'input args))))))
+                                `((output . ,(lazy-tensor-morph-variable out)))))
+                            context: ctx trace-with-arguments?: #t name: 'am-forward/ssa)))
+                    (hash-table-set! *ssa-forward-table* ctx-id f)
+                    f))))
+      (let ((specs (ssa-function-specializations f)))
+        (when (and (pair? specs)
+                   (not (equal? (cadr (assq 'input (car specs))) (vector->list (morph-shape x-morph)))))
           (error 'am-forward/ssa
                  "input shape differs from the one this context was compiled for"
-                 x-shape (caddr state)))
-        (hash-table-set! (ssa-program-constants prog) (ssa-value-id x-const) x-morph)
-        (let ((out-arr (car (ssa-realize/ctx ctx prog))))
-          (unless (eq? (context-mode ctx) 'replay)
-            (am-finalize-context! ctx))
-          (am-reset-context! ctx)
-          (get-or-make-lazy (am:make-var out-arr #f))))))
+                 (morph-shape x-morph) (cadr (assq 'input (car specs))))))
+      (let-values (((outputs grads) (ssa-function-call f `((input . ,x-morph)))))
+        (unless (hash-table-ref/default *ssa-checked-table* ctx-id #f)
+          (when (memq 'input (cdr (assq 'unused (car (ssa-function-stats f)))))
+            (error 'am-forward/ssa "the model output does not depend on the input"))
+          (hash-table-set! *ssa-checked-table* ctx-id #t))
+        (get-or-make-lazy (am:make-var (cdr (assq 'output outputs)) #f)))))
+
+
+  ;;;; ================================================================
+  ;;;; Compiled functions over tensors and variable trees
+  ;;;;
+  ;;;; make-am-function wraps an SSA function (array-morphisms-function)
+  ;;;; for nanograd values.  Its arguments are strict tensors, lazy
+  ;;;; tensors with concrete values, or variable trees of nanograd-spec;
+  ;;;; a tree is passed to the compiled program as one argument per leaf,
+  ;;;; named by the argument's name and the leaf's path.  The build
+  ;;;; procedure sees lazy tensors, and lazy trees of the same names as the
+  ;;;; trees bound.  Outputs come back as strict tensors, and gradients can
+  ;;;; be written into the gradient vectors of the bound strict tensors,
+  ;;;; so that clipping, optimizers and averaging run on them unchanged.
+  ;;;; ================================================================
+
+  (define (tensor->morphism t)
+    "A concrete array over the values of tensor T: the data vector of a
+     strict tensor, shared, or the concrete value of a lazy tensor."
+    (cond ((lazy-tensor? t)
+           (let ((m (am:var-value (lazy-tensor-morph-variable t))))
+             (unless (concrete-array? m)
+               (error 'am-function-call "a lazy argument must have a concrete value"))
+             m))
+          ((tensor? t)
+           (make-morphism (tensor-data t) (tensor-shape t) (tensor-dtype t)))
+          (else (error 'am-function-call "not a tensor" t))))
+
+  (define (vars->lazy tree)
+    "The variable tree TREE (a tree of nanograd-spec, such as a vars
+     record or its params) with every tensor replaced by a lazy tensor
+     over the same data vector, so that in-place changes of either are
+     seen by both.  A lazy tensor requires grad when its tensor does."
+    (tree-map (lambda (t)
+                (get-or-make-lazy (am:make-var (tensor->morphism t) (tensor-requires-grad? t))))
+              tree))
+
+  ;; The compiled function, the predicate on argument names given as
+  ;; wrt, and, during a call, the layout of its arguments, per argument
+  ;; (root kind template leaf-names) with kind tensor or tree, and the
+  ;; flat names to differentiate.
+  (define-record-type am-function
+    (%make-am-function build options core wrt-root? layout grad-names)
+    am-function?
+    (build am-function-build)
+    (options am-function-options)        ; (max-specializations name)
+    (core am-function-core am-function-core-set!)
+    (wrt-root? am-function-wrt-root?)
+    (layout am-function-layout am-function-layout-set!)
+    (grad-names am-function-grad-names am-function-grad-names-set!))
+
+  (define (leaf-name root path)
+    (string->symbol (string-append (symbol->string root) "/" (path->string path))))
+
+  (define (as-morph-variable v)
+    (cond ((lazy-tensor? v) (lazy-tensor-morph-variable v))
+          ((am:morph-variable? v) v)
+          (else (error 'make-am-function "an output must be a lazy tensor or a morph-variable" v))))
+
+  (define (make-am-function build #!key (wrt '()) (loss #f) (cotangents '())
+                            (max-specializations #f) (context #f)
+                            (trace-with-arguments? #f) (name 'am-function))
+    "A compiled function over nanograd values (see make-ssa-function of
+     array-morphisms-function).
+
+     BUILD receives an association list from argument names to lazy
+     tensors, or, for an argument bound to a variable tree, to a lazy
+     tree of the same names; it returns an association list from output
+     names to lazy tensors (or morph-variables).
+
+     WRT lists the arguments to differentiate (or is a predicate on
+     argument names).  A tensor argument in WRT is differentiated; for a
+     tree argument in WRT, its leaves whose tensors require grad are.
+     LOSS, COTANGENTS, MAX-SPECIALIZATIONS, CONTEXT and
+     TRACE-WITH-ARGUMENTS? are as for make-ssa-function.  With
+     TRACE-WITH-ARGUMENTS?, a lazy tensor bound as an argument is the same
+     program constant as the lazy tensor itself, so BUILD may use the
+     layers of a lazy model, which hold their parameters, with those
+     parameters bound as arguments."
+    (let* ((wrt-root? (cond ((procedure? wrt) wrt)
+                            ((list? wrt) (lambda (r) (and (memq r wrt) #t)))
+                            (else (error 'make-am-function "wrt must be a list or a predicate" wrt))))
+           (self (%make-am-function build (list max-specializations trace-with-arguments? name)
+                                    #f wrt-root? '() '()))
+           (core (make-ssa-function
+                  (lambda (flat-args)
+                    (let* ((lazy-of (lambda (n) (get-or-make-lazy (cdr (assq n flat-args)))))
+                           (args (map (lambda (entry)
+                                        (let ((root (car entry))
+                                              (kind (cadr entry))
+                                              (template (caddr entry))
+                                              (names (cadddr entry)))
+                                          (cons root
+                                                (if (eq? kind 'tensor)
+                                                    (lazy-of root)
+                                                    (tree-replace-leaves template (map lazy-of names))))))
+                                      (am-function-layout self))))
+                      (map (lambda (o) (cons (car o) (as-morph-variable (cdr o))))
+                           (build args))))
+                  wrt: (lambda (n) (and (memq n (am-function-grad-names self)) #t))
+                  loss: loss cotangents: cotangents
+                  max-specializations: max-specializations context: context
+                  trace-with-arguments?: trace-with-arguments? name: name)))
+      (am-function-core-set! self core)
+      self))
+
+  (define (morphism->tensor m copy?)
+    ;; A strict tensor without gradient over the values of concrete array M.
+    (let ((data (morphism->srfi4 m))
+          (shape (vector->list (morph-shape m)))
+          (dtype (morph-dtype m)))
+      (make-base-tensor (if (and copy? (eq? data (concrete-data m)))
+                            (copy-typed-vector data dtype)
+                            data)
+                        shape dtype #f)))
+
+  (define (concrete-data m)
+    (cases array-morphism m
+      (concrete-array (data shape strides offset dtype alloc-id batch-axis) data)
+      (else #f)))
+
+  (define (copy-typed-vector v dtype)
+    (let* ((n (srfi4-length v dtype))
+           (out (allocate-typed-vector dtype n)))
+      (move-memory! v out (* n (dtype-bytes dtype)))
+      out))
+
+  (define (dtype-bytes dtype)
+    (case dtype ((f32 s32) 4) ((f64 s64) 8) (else (error "dtype-bytes: unsupported dtype" dtype))))
+
+  (define (install-grad! t g)
+    ;; Writes the gradient vector G into the gradient of the strict tensor T.
+    (let* ((dtype (tensor-dtype t))
+           (n (srfi4-length g dtype))
+           (current (tensor-grad t)))
+      (if (and current (= (srfi4-length current dtype) n))
+          (move-memory! g current (* n (dtype-bytes dtype)))
+          (set-grad! t (copy-typed-vector g dtype)))))
+
+  (define (binding-leaves b)
+    ;; The leaves of binding B as (flat-name . tensor), in tree order.
+    (let ((root (car b)) (v (cdr b)))
+      (if (tensor? v)
+          (list (cons root v))
+          (map (lambda (p) (cons (leaf-name root (car p)) (cdr p))) (tree-paths v)))))
+
+  (define (run-am-function f bindings cotangents into)
+    ;; Evaluates F; returns the outputs and the gradients as
+    ;; association lists from flat names to arrays.
+    (let* ((wrt-root? (am-function-wrt-root? f))
+           (layout
+            (map (lambda (b)
+                   (let ((root (car b)) (v (cdr b)))
+                     (if (tensor? v)
+                         (list root 'tensor #f (list root))
+                         (list root 'tree v (map car (binding-leaves b))))))
+                 bindings))
+           (grad-names
+            (append-map (lambda (b)
+                          (cond ((not (wrt-root? (car b))) '())
+                                ((tensor? (cdr b)) (list (car b)))
+                                (else (filter-map (lambda (l) (and (tensor-requires-grad? (cdr l)) (car l)))
+                                                  (binding-leaves b)))))
+                        bindings))
+           (flat (append-map (lambda (b)
+                               (map (lambda (l) (cons (car l) (tensor->morphism (cdr l))))
+                                    (binding-leaves b)))
+                             bindings)))
+      (am-function-layout-set! f layout)
+      (am-function-grad-names-set! f grad-names)
+      (dynamic-wind
+       (lambda () #f)
+       (lambda ()
+         (ssa-function-call (am-function-core f) flat
+                            cotangents: (map (lambda (c) (cons (car c) (tensor->morphism (cdr c))))
+                                             cotangents)
+                            into: (map (lambda (i) (cons (car i) (tensor-data (cdr i)))) into)))
+       (lambda ()
+         (am-function-layout-set! f '())
+         (am-function-grad-names-set! f '())))))
+
+  (define (am-function-call f bindings #!key (cotangents '()) (copy? #f) (into '())
+                            (install-grads? #f))
+    "Evaluates the compiled function F on BINDINGS, an association list from
+     argument names to strict tensors, lazy tensors with concrete values,
+     or variable trees.  Returns two values: an association list from
+     output names to strict tensors without gradients, and one from the
+     differentiated arguments to their gradients (tensors, or for a tree
+     a tree of the same names whose leaves are the gradient tensors, #f
+     for leaves not differentiated).  COTANGENTS maps the function's
+     cotangent outputs to tensors.
+
+     Output and gradient tensors share the compiled function's buffers
+     and are overwritten by its next call with the same argument shapes,
+     unless COPY? is true.  INTO maps output names to strict tensors of
+     the output's size: those outputs are written into their data
+     vectors and returned as those tensors' values.  With INSTALL-GRADS?
+     true, each gradient is also copied into the gradient vector of the
+     strict tensor it belongs to."
+    (let-values (((outs grads) (run-am-function f bindings cotangents into)))
+      (let* ((wrt-root? (am-function-wrt-root? f))
+             (grad-tensor (lambda (n)
+                            (let ((g (assq n grads)))
+                              (and g (morphism->tensor (cdr g) copy?)))))
+             (grad-result
+              (filter-map (lambda (b)
+                            (and (wrt-root? (car b))
+                                 (cons (car b)
+                                       (if (tensor? (cdr b))
+                                           (grad-tensor (car b))
+                                           (tree-replace-leaves
+                                            (cdr b) (map (lambda (l) (grad-tensor (car l)))
+                                                         (binding-leaves b)))))))
+                          bindings)))
+        (when install-grads?
+          (for-each (lambda (b)
+                      (for-each (lambda (l)
+                                  (let ((g (assq (car l) grads)))
+                                    (when (and g (strict-tensor? (cdr l)))
+                                      (install-grad! (cdr l) (morphism->srfi4 (cdr g))))))
+                                (binding-leaves b)))
+                    bindings))
+        (values (map (lambda (o)
+                       (cons (car o) (morphism->tensor (cdr o) (and copy? (not (assq (car o) into))))))
+                     outs)
+                grad-result))))
+
+  (define (am-function->op f)
+    "A procedure over strict tensors that computes F and records the
+     result in nanograd's autograd graph as a single node.
+
+     The procedure takes bindings as am-function-call does (strict
+     tensors and variable trees of strict tensors) and returns an
+     association list from F's output names to new strict tensors.  When
+     some bound tensor requires grad, the outputs require grad too, and
+     backward! through any of them reaches one node whose backward step
+     runs F's vector-Jacobian product with the gradients of all outputs
+     (zeros for an output nothing used) and adds the results to the
+     gradients of the bound tensors that require grad.
+
+     The backward step computes the forward pass again rather than
+     keeping its intermediate values, so it costs one more forward pass;
+     the bound tensors must keep their values until backward! has run.
+     Only F's build procedure, max-specializations, trace-with-arguments?
+     and name are used: the node differentiates every bound tensor that
+     requires grad, whatever F's wrt, loss and cotangents."
+    (let* ((build (am-function-build f))
+           (max-specs (car (am-function-options f)))
+           (trace? (cadr (am-function-options f)))
+           (name (caddr (am-function-options f)))
+           (grad-roots '())
+           (forward-fn (make-am-function build max-specializations: max-specs
+                                         trace-with-arguments?: trace? name: name))
+           (joint-fn (make-am-function build
+                                       wrt: (lambda (r) (and (memq r grad-roots) #t))
+                                       cotangents: 'all
+                                       max-specializations: max-specs
+                                       trace-with-arguments?: trace? name: name)))
+      (lambda (bindings)
+        (let* ((leaves (append-map (lambda (b) (map cdr (binding-leaves b))) bindings))
+               (roots (filter-map (lambda (b)
+                                    (and (any tensor-requires-grad? (map cdr (binding-leaves b)))
+                                         (car b)))
+                                  bindings)))
+          (let-values (((outs grads) (am-function-call forward-fn bindings copy?: #t)))
+            (if (null? roots)
+                outs
+                (let* ((dtype (tensor-dtype (cdar outs)))
+                       (node (make-base-tensor (allocate-typed-vector dtype 1) '(1) dtype #t))
+                       (results (map (lambda (o)
+                                       (let ((t (cdr o)))
+                                         (cons (car o)
+                                               (make-base-tensor (tensor-data t) (tensor-shape t)
+                                                                 (tensor-dtype t) #t))))
+                                     outs)))
+                  (for-each (lambda (r) (set-backward-fn! (cdr r) (lambda () #f) (list node)))
+                            results)
+                  (set-backward-fn!
+                   node
+                   (lambda ()
+                     (set! grad-roots roots)
+                     (let-values (((o g)
+                                   (run-am-function
+                                    joint-fn bindings
+                                    (map (lambda (r)
+                                           (let ((t (cdr r)))
+                                             (cons (car r) (make-base-tensor (tensor-grad t) (tensor-shape t)
+                                                                             (tensor-dtype t) #f))))
+                                         results)
+                                    '())))
+                       (for-each (lambda (b)
+                                   (for-each (lambda (l)
+                                               (let ((gl (assq (car l) g)))
+                                                 (when (and gl (tensor-requires-grad? (cdr l)))
+                                                   (add-to-grad! (cdr l) (morphism->srfi4 (cdr gl))))))
+                                             (binding-leaves b)))
+                                 bindings)))
+                   leaves)
+                  results)))))))
+
+  (define (am-function-specializations f)
+    "The argument signatures of the specializations of F (see
+     ssa-function-specializations); tree leaves appear under their flat
+     names, root/path."
+    (ssa-function-specializations (am-function-core f)))
+
+  (define (am-function-stats f)
+    "Statistics of the specializations of F (see ssa-function-stats)."
+    (ssa-function-stats (am-function-core f)))
+
+  (define (am-function-forget! f)
+    "Drops all specializations of F."
+    (ssa-function-forget! (am-function-core f)))
 
   (define (am-replay-plan-stats ctx)
     "Return alist of (tag . count) for the SSA replay plan compiled for ctx."
-    (let* ((ctx-id (morphism-context-id ctx))
-           (state  (hash-table-ref/default *ssa-state-table* ctx-id #f)))
-      (if state
-          (replay-plan-stats (car state))
+    (let ((f (hash-table-ref/default *ssa-state-table* (morphism-context-id ctx) #f)))
+      (or (and f (pair? (ssa-function-specializations f))
+               (cdr (assq 'plan (car (ssa-function-stats f)))))
           '())))
 
 ) ; end module array-morphisms-nanograd

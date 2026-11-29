@@ -35,7 +35,7 @@
              (extension nanograd-array-morphisms
                         (source "array-morphisms-nanograd.scm")
                         (csc-options "-O2" "-d1")
-                        (component-dependencies nanograd-autograd nanograd-layer))
+                        (component-dependencies nanograd-autograd nanograd-layer nanograd-spec))
              )
 
  (test-dependencies test)
