@@ -26,12 +26,17 @@
    lazy-tensor-morph-variable
    get-or-make-lazy
 
+   ;; Operands of lazy operations
+   lazy-operand-var
+
    ;; Activation bridge
    activation-forward-am
 
    ;; Loss functions
    am-mse-loss
    am-cross-entropy-loss
+   am-binary-cross-entropy-with-logits
+   am-argmax-correct
 
     ;; AM-backed layers (satisfy nanograd layer? protocol)
     make-am-dense-layer
@@ -70,7 +75,8 @@
    fresh-copy-morphism)
 
   (import scheme (chicken base) (chicken random))
-  (import (only srfi-1 map filter fold for-each any every append-map filter-map iota make-list))
+  (import (only srfi-1 map filter fold for-each any every append-map filter-map iota make-list
+                      last drop-right))
   (import srfi-4)
   (import (only srfi-69 make-hash-table hash-table-ref hash-table-ref/default hash-table-set! eq?-hash))
   (import yasos)
@@ -179,15 +185,23 @@
       (concrete-array (data shape strides offset dtype alloc-id batch-axis)
         (let ((n     (shape-size shape))
               (nstrs (compute-strides shape)))
-          (if (and (= offset 0) (equal? strides nstrs) (= n (srfi4-length data dtype)))
-              data
+          (cond
+           ((and (= offset 0) (equal? strides nstrs) (= n (srfi4-length data dtype)))
+            data)
+           ((equal? strides nstrs)
+            ;; row-major inside a larger buffer: one block copy
+            (let ((fresh (allocate-typed-vector dtype n))
+                  (bytes (dtype-bytes dtype)))
+              (move-memory! data fresh (* n bytes) (* offset bytes) 0)
+              fresh))
+           (else
               (let ((fresh (allocate-typed-vector dtype n)))
                 (do ((i 0 (+ i 1)))
                     ((= i n) fresh)
                   (let* ((multi (linear-to-multi-index i shape))
                          (phys  (multi-to-linear-index multi strides offset)))
                     (typed-vector-set! fresh dtype i
-                                       (typed-vector-ref data dtype phys))))))))
+                                       (typed-vector-ref data dtype phys)))))))))
       (else (error "morphism->srfi4: realization produced non-concrete result"))))
 
   (define (srfi4->morphism vec shape dtype)
@@ -330,6 +344,27 @@
         (when (am:var-requires-grad? mv)
           (am:backward! mv)))
 
+       ;; ---- Operations protocol (nanograd-autograd, nanograd-layer) ----
+       ;; Each method receives the arguments of the public function.
+       ((tensor-add self a b) (lazy-elementwise 'add am:var+ a b))
+       ((tensor-sub self a b) (lazy-elementwise 'sub am:var- a b))
+       ((tensor-mul self a b) (lazy-elementwise 'mul am:var* a b))
+       ((tensor-matmul self a b) (lazy-matmul a b))
+       ((tensor-scale self x scalar) (lazy-scale x scalar))
+       ((tensor-relu self x) (lazy-unary 'relu am:var-relu x))
+       ((tensor-tanh self x) (lazy-unary 'tanh-op am:var-tanh x))
+       ((tensor-sigmoid self x) (lazy-unary 'sigmoid am:var-sigmoid x))
+       ((tensor-gelu self x) (lazy-unary 'gelu var-gelu x))
+       ((tensor-silu self x) (lazy-unary 'silu var-silu x))
+       ((tensor-softmax self x . options) (apply lazy-softmax x options))
+       ((tensor-log-softmax self x . options) (apply lazy-log-softmax x options))
+       ((tensor-rmsnorm self x weight . options) (apply lazy-rmsnorm x weight options))
+       ((tensor-slice self x start length) (lazy-slice x start length))
+       ((tensor-layer-norm self x gamma beta . options)
+        (apply lazy-layer-norm x gamma beta options))
+       ((tensor-dense-forward self weight bias activation input)
+        (lazy-dense-forward weight bias activation input))
+
        ;; ---- Structural operations (zero-copy) ----
        ((reshape self new-shape)
         (get-or-make-lazy (am:var-reshape mv new-shape)))
@@ -399,6 +434,168 @@
 
 
   ;;;; ================================================================
+  ;;;; Operations protocol
+  ;;;;
+  ;;;; Lazy versions of the strict operations of nanograd-autograd and
+  ;;;; nanograd-layer, the methods of make-lazy-tensor.  They take the
+  ;;;; arguments of the public functions and build array-morphisms-grad
+  ;;;; graphs; nothing is computed until the graph is realized.  A strict
+  ;;;; tensor among the operands becomes a constant of the graph when it
+  ;;;; does not require gradients (a fixed norm weight, a mask); one that
+  ;;;; requires gradients is an error, since its gradient would be lost.
+  ;;;; ================================================================
+
+  (define (operand-var who x)
+    "The morph-variable of the operand X of the operation WHO."
+    (cond ((lazy-tensor? x) (lazy-tensor-mv x))
+          ((strict-tensor? x)
+           (when (tensor-requires-grad? x)
+             (error who "a strict tensor that requires gradients cannot be an operand of a lazy operation"
+                    (tensor-shape x)))
+           (am:make-var (srfi4->morphism (tensor-data x) (list->vector (tensor-shape x))
+                                         (tensor-dtype x))
+                        #f))
+          (else (error who "not a tensor" x))))
+
+  (define (lazy-operand-var who x)
+    "The morph-variable of X as an operand of the lazy operation WHO: a
+     lazy tensor's own, or a constant holding the data of a strict tensor
+     that does not require gradients (one that does is an error)."
+    (operand-var who x))
+
+  (define (var-shape v) (vector->list (morph-shape (am:var-value v))))
+  (define (var-dtype v) (morph-dtype (am:var-value v)))
+
+  (define (scalar-var x dtype)
+    "A constant of one element, X, broadcast against any shape."
+    (am:make-var (morph-from-list (list (exact->inexact x)) '(1) dtype) #f))
+
+  (define (last-axis v) (- (length (var-shape v)) 1))
+
+  (define (operation-axis who axis v)
+    (let* ((n (length (var-shape v)))
+           (a (if (< axis 0) (+ n axis) axis)))
+      (unless (and (>= a 0) (< a n))
+        (error who "axis out of range" axis (var-shape v)))
+      a))
+
+  (define (lazy-elementwise who op a b)
+    "OP on A and B element by element.  As in the strict operations, B
+     may have another shape with the same number of elements; the result
+     has the shape of A."
+    (let* ((va (operand-var who a))
+           (vb (operand-var who b))
+           (sa (var-shape va))
+           (sb (var-shape vb)))
+      (get-or-make-lazy
+       (op va (cond ((equal? sa sb) vb)
+                    ((= (apply * sa) (apply * sb)) (am:var-reshape vb sa))
+                    (else (error who "operands differ in size" sa sb)))))))
+
+  (define (lazy-unary who f x)
+    (get-or-make-lazy (f (operand-var who x))))
+
+  (define (lazy-scale x scalar)
+    (let ((v (operand-var 'scale-op x)))
+      (get-or-make-lazy (am:var* v (scalar-var scalar (var-dtype v))))))
+
+  (define (lazy-matmul a b)
+    "Matrix times matrix, or matrix times vector."
+    (let* ((va (operand-var 'matmul-op a))
+           (vb (operand-var 'matmul-op b))
+           (sa (var-shape va))
+           (sb (var-shape vb)))
+      (get-or-make-lazy
+       (cond ((and (= (length sa) 2) (= (length sb) 2)) (am:var-matmul va vb))
+             ((and (= (length sa) 2) (= (length sb) 1))
+              (am:var-reshape (am:var-matmul va (am:var-reshape vb (list (car sb) 1)))
+                              (list (car sa))))
+             (else (error 'matmul-op "expected a matrix times a matrix or a vector" sa sb))))))
+
+  (define (var-gelu v)
+    "GeLU with the tanh approximation, as the strict gelu:
+     x / 2 (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))."
+    (let* ((dt (var-dtype v))
+           (inner (am:var+ v (am:var* (scalar-var 0.044715 dt) (am:var* v (am:var* v v)))))
+           (t (am:var-tanh (am:var* (scalar-var 0.7978845608028654 dt) inner))))
+      (am:var* (am:var* (scalar-var 0.5 dt) v) (am:var+ (scalar-var 1.0 dt) t))))
+
+  (define (var-silu v)
+    (am:var* v (am:var-sigmoid v)))
+
+  (define (shifted-by-max v axis)
+    "V minus its maximum along AXIS.  The maximum is a constant of the
+     graph, which leaves the gradients of softmax and log-softmax
+     unchanged, since both are invariant under such a shift."
+    (am:var- v (am:make-var (morph-reduce 'max (am:var-value v) (list axis) #t) #f)))
+
+  (define (lazy-softmax x #!key (axis -1))
+    (let* ((v (operand-var 'softmax x))
+           (ax (operation-axis 'softmax axis v))
+           (e (am:var-exp (shifted-by-max v ax))))
+      (get-or-make-lazy (am:var/ e (am:var-sum e (list ax) #t)))))
+
+  (define (lazy-log-softmax x #!key (axis -1))
+    (let* ((v (operand-var 'log-softmax x))
+           (ax (operation-axis 'log-softmax axis v))
+           (s (shifted-by-max v ax)))
+      (get-or-make-lazy
+       (am:var- s (am:var-log (am:var-sum (am:var-exp s) (list ax) #t))))))
+
+  (define (lazy-slice x start length)
+    "The LENGTH entries of X along its first axis from START: a gather
+     with the indices START .. START + LENGTH - 1, whose gradient adds back
+     into those entries."
+    (let* ((v (operand-var 'slice-tensor x))
+           (n (car (var-shape v))))
+      (unless (and (>= start 0) (> length 0) (<= (+ start length) n))
+        (error 'slice-tensor "slice out of bounds" start length n))
+      (get-or-make-lazy
+       (am:var-gather v (morph-from-list (iota length start) (list length) 's32) axis: 0))))
+
+  (define (lazy-rmsnorm x weight #!key (epsilon 1e-5))
+    (let* ((v (operand-var 'rmsnorm x))
+           (g (operand-var 'rmsnorm weight))
+           (ax (last-axis v))
+           (ms (am:var-mean (am:var* v v) (list ax) #t))
+           (rms (am:var-sqrt (am:var+ ms (scalar-var epsilon (var-dtype v))))))
+      (get-or-make-lazy (am:var* (am:var/ v rms) g))))
+
+  (define (lazy-layer-norm x gamma beta #!key (epsilon 1e-5))
+    (let* ((v (operand-var 'layer-norm x))
+           (g (operand-var 'layer-norm gamma))
+           (b (operand-var 'layer-norm beta))
+           (ax (last-axis v))
+           (d (am:var- v (am:var-mean v (list ax) #t)))
+           (var (am:var-mean (am:var* d d) (list ax) #t))
+           (sd (am:var-sqrt (am:var+ var (scalar-var epsilon (var-dtype v))))))
+      (get-or-make-lazy (am:var+ (am:var* (am:var/ d sd) g) b))))
+
+  (define (lazy-dense-forward weight bias activation input)
+    "The dense layer on every vector along the last axis of INPUT: the
+     rows are one matrix product with the transposed weight, then the
+     bias and the activation."
+    (let* ((w (operand-var 'dense-forward weight))
+           (x (operand-var 'dense-forward input))
+           (b (and bias (operand-var 'dense-forward bias)))
+           (out-dim (car (var-shape w)))
+           (in-dim (cadr (var-shape w)))
+           (shape (var-shape x)))
+      (unless (and (pair? shape) (= (last shape) in-dim))
+        (error 'dense-forward "input size mismatch" in-dim shape))
+      (let* ((rows (if (= (length shape) 2)
+                       x
+                       (am:var-reshape x (list (quotient (apply * shape) in-dim) in-dim))))
+             (y (am:var-matmul rows (am:var-transpose w '(1 0))))
+             (y (if b (am:var+ y b) y))
+             (out-shape (append (drop-right shape 1) (list out-dim))))
+        (activation-forward activation
+                            (get-or-make-lazy (if (= (length shape) 2)
+                                                  y
+                                                  (am:var-reshape y out-shape)))))))
+
+
+  ;;;; ================================================================
   ;;;; Loss functions
   ;;;; ================================================================
 
@@ -412,28 +609,145 @@
       (get-or-make-lazy
        (am:var-mean (am:var-pow (am:var- p t) two)))))
 
-  (define (am-cross-entropy-loss logits-lt target-lt)
-    "Numerically stable softmax cross-entropy.
-     logits: [batch, C] lazy tensor of unnormalized scores.
-     target: [batch, C] lazy tensor of one-hot labels.
-     Returns a scalar lazy tensor."
-    (let* ((p     (lazy-tensor-morph-variable logits-lt))
-           (t     (lazy-tensor-morph-variable target-lt))
-           (pv    (am:var-value p))
-           (dt    (morph-dtype pv))
-           ;; shift by max for numerical stability
-           (max-v (am:make-var (morph-reduce 'max pv '(1) #t) #f))
-           (shift (am:var- p max-v))
-           (exp-s (am:var-exp shift))
-           ;; log-sum-exp
-           (sum-e (am:var-sum exp-s '(1) #t))
-           (log-s (am:var-log sum-e))
-           ;; log-softmax
-           (lp    (am:var- shift log-s))
-           ;; per-sample cross-entropy
-           (per-s (am:var-sum (am:var* t lp) '(1))))
-      (get-or-make-lazy
-       (am:var-negate (am:var-mean per-s)))))
+  ;; The targets, weights and masks of the losses below take no
+  ;; gradient.  CONSTANT-VAR gives X as a variable without gradients: a
+  ;; lazy tensor under stop-gradient, a strict tensor's data, or an
+  ;; SRFI-4 vector of DTYPE elements, shaped SHAPE.
+  (define (constant-var who x shape dtype)
+    (cond ((lazy-tensor? x) (am:var-stop-gradient (lazy-tensor-mv x)))
+          ((strict-tensor? x)
+           (am:make-var (srfi4->morphism (tensor-data x) (list->vector (tensor-shape x))
+                                         (tensor-dtype x))
+                        #f))
+          ((or (f32vector? x) (f64vector? x))
+           (unless (= (srfi4-length x dtype) (apply * shape))
+             (error who "vector length differs from the expected size" (apply * shape)))
+           (am:make-var (srfi4->morphism x (list->vector shape) dtype) #f))
+          (else (error who "expected a tensor or a numeric vector" x))))
+
+  (define (as-shape v shape)
+    (if (equal? (var-shape v) shape) v (am:var-reshape v shape)))
+
+  ;; The smallest weight total that is not treated as zero.  Added to the
+  ;; total of the weights of a weighted mean, it changes no positive total
+  ;; representable next to the losses and makes a total of zero (all
+  ;; weights zero, all weighted losses zero) give a loss of zero, as the
+  ;; strict losses do.
+  (define weight-total-floor 1e-30)
+
+  (define (reduce-losses who per weights reduction)
+    "Reduces the variable PER of losses with the optional variable WEIGHTS
+     of the same shape: 'mean is the mean, or with weights the weighted sum
+     over the total weight; 'sum the (weighted) sum; 'none the (weighted)
+     losses themselves."
+    (let ((weighted (if weights (am:var* per weights) per))
+          (dt (var-dtype per)))
+      (case reduction
+        ((none) weighted)
+        ((sum) (am:var-sum weighted))
+        ((mean) (if weights
+                    (am:var/ (am:var-sum weighted)
+                             (am:var+ (am:var-sum weights) (scalar-var weight-total-floor dt)))
+                    (am:var-mean weighted)))
+        (else (error who "reduction must be mean, sum or none" reduction)))))
+
+  (define (am-cross-entropy-loss logits targets #!key (weights #f) (reduction 'mean))
+    "Softmax cross-entropy of the rows of LOGITS (rows, C), a lazy tensor
+     of unnormalized scores, computed stably.
+
+     TARGETS is either one-hot, of shape (rows, C), or the class of each
+     row, of shape (rows) or (rows, 1), with integer values (s32, s64, or
+     floats that are integers); a lazy tensor, a strict tensor or, for
+     classes, an SRFI-4 vector.  A class index is read with a gather, so no
+     one-hot matrix is built.  WEIGHTS, optional, multiplies the loss of
+     each row: a tensor or an SRFI-4 vector of rows numbers.
+
+     REDUCTION 'mean gives the mean over rows, or with WEIGHTS the weighted
+     sum divided by the total weight (0 when every weight is 0); 'sum the
+     (weighted) sum; 'none the (weighted) loss of each row, shape (rows).
+     Targets and weights take no gradient.  The result is a lazy tensor."
+    (let* ((p (lazy-tensor-morph-variable logits))
+           (shape (var-shape p))
+           (dt (var-dtype p)))
+      (unless (= (length shape) 2)
+        (error 'am-cross-entropy-loss "logits must be (rows, classes)" shape))
+      (let* ((rows (car shape))
+             (lp (am:var- (shifted-by-max p 1)
+                          (am:var-log (am:var-sum (am:var-exp (shifted-by-max p 1)) '(1) #t))))
+             (target-shape (cond ((tensor? targets) (tensor-shape targets))
+                                 (else (list rows))))
+             (per (cond ((equal? target-shape shape)
+                         (am:var-negate
+                          (am:var-sum (am:var* (constant-var 'am-cross-entropy-loss targets shape dt) lp)
+                                      '(1))))
+                        ((member target-shape (list (list rows) (list rows 1)))
+                         (let ((ids (constant-var 'am-cross-entropy-loss targets target-shape dt)))
+                           (am:var-negate
+                            (am:var-reshape (am:var-gather-along lp (as-shape ids (list rows 1)) 1)
+                                            (list rows)))))
+                        (else (error 'am-cross-entropy-loss
+                                     "targets must be one-hot (rows, C) or classes (rows)"
+                                     target-shape shape))))
+             (w (and weights (as-shape (constant-var 'am-cross-entropy-loss weights (list rows) dt)
+                                       (list rows)))))
+        (get-or-make-lazy (reduce-losses 'am-cross-entropy-loss per w reduction)))))
+
+  (define (am-binary-cross-entropy-with-logits logits targets #!key (weights #f) (reduction 'mean))
+    "Binary cross-entropy on the lazy tensor LOGITS, element by element:
+     for a logit q and a target t in [0, 1],
+       l = softplus(q) - t q,
+     with softplus(q) = m + log(exp(-m) + exp(q - m)) and m = max(q, 0)
+     held constant, which never overflows and whose gradient is exactly
+     sigmoid(q) - t.  TARGETS has the shape of LOGITS (a tensor, or an
+     SRFI-4 vector); WEIGHTS, optional, weights each element.  REDUCTION
+     'mean, 'sum or 'none as for am-cross-entropy-loss, over all elements.
+     Targets and weights take no gradient."
+    (let* ((q (lazy-tensor-morph-variable logits))
+           (shape (var-shape q))
+           (dt (var-dtype q))
+           (t (as-shape (constant-var 'am-binary-cross-entropy-with-logits targets shape dt) shape))
+           (m (am:var-stop-gradient (am:var-relu q)))
+           (softplus (am:var+ m (am:var-log (am:var+ (am:var-exp (am:var-negate m))
+                                                    (am:var-exp (am:var- q m))))))
+           (per (am:var- softplus (am:var* t q)))
+           (w (and weights
+                   (as-shape (constant-var 'am-binary-cross-entropy-with-logits weights shape dt)
+                             shape))))
+      (get-or-make-lazy (reduce-losses 'am-binary-cross-entropy-with-logits per w reduction))))
+
+  (define (am-argmax-correct logits targets)
+    "Per row of LOGITS (rows, C), a lazy tensor, 1 when the target class
+     attains the row's maximum and 0 otherwise, as a lazy tensor (rows)
+     of the logits' dtype without gradient.  TARGETS as for
+     am-cross-entropy-loss: one-hot (rows, C) or classes (rows).  A row
+     whose maximum is attained by several classes counts as correct when
+     the target is one of them."
+    (let* ((p (lazy-tensor-morph-variable logits))
+           (shape (var-shape p))
+           (dt (var-dtype p)))
+      (unless (= (length shape) 2)
+        (error 'am-argmax-correct "logits must be (rows, classes)" shape))
+      (let* ((rows (car shape))
+             (v (am:var-value p))
+             (row-max (morph-reduce 'max v '(1) #t))
+             (target-shape (if (tensor? targets) (tensor-shape targets) (list rows)))
+             (target-logit
+              (cond ((equal? target-shape shape)
+                     ;; the largest logit among the target classes of the row
+                     (let ((onehot (am:var-value (constant-var 'am-argmax-correct targets shape dt))))
+                       (morph-reduce 'max (morph+ (morph* onehot v)
+                                                  (morph* (morph- (morph-from-list '(1.0) '(1) dt) onehot)
+                                                          (morph-from-list '(-1e30) '(1) dt)))
+                                     '(1) #t)))
+                    ((member target-shape (list (list rows) (list rows 1)))
+                     (let ((ids (constant-var 'am-argmax-correct targets target-shape dt)))
+                       (morph-gather-along v (am:var-value (as-shape ids (list rows 1))) 1)))
+                    (else (error 'am-argmax-correct
+                                 "targets must be one-hot (rows, C) or classes (rows)"
+                                 target-shape shape)))))
+        (get-or-make-lazy
+         (am:var-reshape (am:make-var (morph-cast (morph>= target-logit row-max) dt) #f)
+                         (list rows))))))
 
 
   ;;;; ================================================================

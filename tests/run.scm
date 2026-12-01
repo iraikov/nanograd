@@ -42,7 +42,9 @@
     "test-am-layer"
     "test-am-network"
     "test-am-ssa"
-    "test-am-function"))
+    "test-am-function"
+    "test-am-specs"
+    "test-am-losses"))
 
 ;; The directory holding this script, so that the suite can be run from
 ;; any working directory.

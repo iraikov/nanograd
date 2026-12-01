@@ -8,7 +8,7 @@
    ;; Layer construction
    make-dense-layer make-sequential make-flatten
    make-dense-spec dense-spec? make-sequential-spec sequential-spec?
-   dense-forward
+   dense-forward tensor-dense-forward tensor-layer-norm
    make-conv2d-layer conv2d-layer?
    
    ;; Layer operations
@@ -350,7 +350,7 @@
   ;; layers.  BIAS is #f for a layer without bias.  1D input (input_dim)
   ;; gives output (output_dim); 2D input (batch_size, input_dim) gives
   ;; (batch_size, output_dim), computed with one BLAS GEMM.
-  (define (dense-forward weight bias activation input)
+  (define (strict-dense-forward weight bias activation input)
     "Applies the dense layer with WEIGHT (output_dim, input_dim), BIAS
      (output_dim) or #f, and ACTIVATION to INPUT."
     (let* ((weight-shape (tensor-shape weight))
@@ -783,7 +783,7 @@
   ;;; Layer Normalization
   ;;; ==================================================================
   
-  (define (layer-norm x gamma beta #!key (epsilon 1e-5))
+  (define (strict-layer-norm x gamma beta #!key (epsilon 1e-5))
     "Layer normalization over the last axis of X.
 
      Each row x_r of length D (the last dimension of X) is mapped to
@@ -1739,4 +1739,37 @@
     "Load a model from file"
     (load-layer-from-file filepath))
   
+  ;;; ==================================================================
+  ;;; Operations protocol (see nanograd-autograd)
+  ;;;
+  ;;; dense-forward and layer-norm run the strict code when every tensor
+  ;;; argument is strict, and otherwise the method of the first tensor
+  ;;; argument that is not strict, with all the original arguments.
+  ;;; ==================================================================
+
+  (define (first-non-strict . args)
+    (find (lambda (x) (and (tensor? x) (not (strict-tensor? x)))) args))
+
+  (define-operation (tensor-dense-forward t weight bias activation input)
+    (error 'dense-forward "operation not provided by this kind of tensor" t))
+  (define-operation (tensor-layer-norm t . arguments)
+    (error 'layer-norm "operation not provided by this kind of tensor" t))
+
+  (define (dense-forward weight bias activation input)
+    "Applies the dense layer with WEIGHT (output_dim, input_dim), BIAS
+     (output_dim) or #f, and ACTIVATION to INPUT, of shape (input_dim),
+     (batch, input_dim) or (..., input_dim)."
+    (let ((t (first-non-strict weight bias input)))
+      (if t
+          (tensor-dense-forward t weight bias activation input)
+          (strict-dense-forward weight bias activation input))))
+
+  (define (layer-norm x gamma beta . options)
+    "Layer normalization over the last axis of X with GAMMA and BETA of
+     shape (D); the keyword epsilon: is the epsilon (default 1e-5)."
+    (let ((t (first-non-strict x gamma beta)))
+      (if t
+          (apply tensor-layer-norm t x gamma beta options)
+          (apply strict-layer-norm x gamma beta options))))
+
 ) ;; end module

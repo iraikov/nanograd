@@ -22,6 +22,12 @@
    tensor-force tensor-morphism-value
    lazy-tensor-mv
 
+   ;; Operations protocol: methods for tensor kinds other than strict
+   tensor-add tensor-sub tensor-mul tensor-matmul tensor-scale
+   tensor-relu tensor-tanh tensor-sigmoid tensor-gelu tensor-silu
+   tensor-softmax tensor-log-softmax tensor-rmsnorm tensor-slice
+   require-strict-tensors
+
    ;; Shared backward topo-sort (for lazy tensor integration)
    backward-impl!
    
@@ -369,7 +375,7 @@
   ;;; ==================================================================
 
   ;; Element-wise addition
-  (define (add a b)
+  (define (strict-add a b)
     (assert (eq? (tensor-dtype a) (tensor-dtype b)))
     (let* ((dtype (tensor-dtype a))
            (data-a (tensor-data a))
@@ -402,7 +408,7 @@
         result)))
   
   ;; Element-wise subtraction
-  (define (sub a b)
+  (define (strict-sub a b)
     (assert (eq? (tensor-dtype a) (tensor-dtype b)))
     (let* ((dtype (tensor-dtype a))
            (data-a (tensor-data a))
@@ -439,7 +445,7 @@
         result)))
 
   ;; Element-wise multiplication
-  (define (mul a b)
+  (define (strict-mul a b)
     (assert (eq? (tensor-dtype a) (tensor-dtype b)))
     (let* ((dtype (tensor-dtype a))
            (data-a (tensor-data a))
@@ -581,7 +587,7 @@
 
   ;; Matrix multiplication: C = A @ B
   ;; A: (m, k), B: (k, n), C: (m, n)
-  (define (matmul-op a b)
+  (define (strict-matmul-op a b)
     (assert (eq? (tensor-dtype a) (tensor-dtype b)))
   
     (let* ((dtype (tensor-dtype a))
@@ -782,7 +788,7 @@
 
 
   ;; Scalar multiplication
-  (define (scale-op tensor scalar)
+  (define (strict-scale-op tensor scalar)
     (let* ((dtype (tensor-dtype tensor))
            (data (tensor-data tensor))
            (n (vector-length-for-dtype data dtype))
@@ -1392,7 +1398,7 @@
   ;;; ==================================================================
 
   ;; ReLU activation
-  (define (relu tensor)
+  (define (strict-relu tensor)
     (let* ((dtype (tensor-dtype tensor))
            (data (tensor-data tensor))
            (n (vector-length-for-dtype data dtype))
@@ -1426,7 +1432,7 @@
              (list tensor)))
         result)))
 
-  (define (tanh-op tensor)
+  (define (strict-tanh-op tensor)
   "Element-wise hyperbolic tangent: tanh(x) = (e^x - e^-x)/(e^x + e^-x)
    Gradient: d/dx tanh(x) = 1 - tanh^2(x) = sech^2(x)"
   
@@ -1467,7 +1473,7 @@
   ;; Sigmoid (Logistic) Operation
   ;; ==================================================================
   
-  (define (sigmoid tensor)
+  (define (strict-sigmoid tensor)
     "Element-wise sigmoid: sigm(x) = 1 / (1 + e^-x)
      Gradient: d/dx sigm(x) = sigm(x) * (1 - sigm(x))"
     
@@ -1632,7 +1638,7 @@
 
   ;; GeLU (Gaussian Error Linear Unit): x * \Phi(x)
   ;; Using tanh approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x³)))
-  (define (gelu tensor)
+  (define (strict-gelu tensor)
     "GeLU activation: x * \\Phi(x) where Phi is the standard normal CDF.
      Uses tanh approximation for efficiency.
      Gradient: \\Phi(x) + x * \\phi(x) where \\phi is the standard normal PDF"
@@ -1685,7 +1691,7 @@
       result)))
 
   ;; SiLU / Swish: x * sigmoid(x)
-  (define (silu tensor)
+  (define (strict-silu tensor)
   "SiLU (Sigmoid Linear Unit) activation, also known as Swish: x * sigmoid(x)
    Gradient: sigmoid(x) * (1 + x * (1 - sigmoid(x)))"
   
@@ -1725,7 +1731,7 @@
       result)))
 
 
-  (define (softmax x #!key (axis -1))
+  (define (strict-softmax x #!key (axis -1))
     "Softmax activation with batch support.
 
      For 1D input (n_classes,): Standard softmax
@@ -1967,7 +1973,7 @@
                          axis ndim)))))))
 
 
-  (define (log-softmax x #!key (axis -1))
+  (define (strict-log-softmax x #!key (axis -1))
     "Log-softmax with batch support: log(softmax(x))
    
      More numerically stable than computing log(softmax(x)) separately.
@@ -2775,7 +2781,7 @@
   ;;; Utilities
   ;;; ==================================================================
 
-  (define (rmsnorm x weight #!key (epsilon 1e-5))
+  (define (strict-rmsnorm x weight #!key (epsilon 1e-5))
   "Root Mean Square Normalization with batch support.
    
    For 1D input (d_model,): Standard RMSNorm
@@ -3253,7 +3259,7 @@
            (total-size (apply * shape)))
       (reshape tensor (list total-size))))
 
-  (define (slice-tensor tensor start length)
+  (define (strict-slice-tensor tensor start length)
     "Extract a slice of a tensor along the first dimension.
      
      Args:
@@ -3263,7 +3269,6 @@
        
      Returns:
        Tensor with shape (length, ...)"
-    
     (let* ((dtype (tensor-dtype tensor))
            (shape (tensor-shape tensor))
            (n (car shape))
@@ -3397,5 +3402,142 @@
   (define (sblit out x #!key (Xoffset 0) (Yoffset 0) (size #f))
     (let ((size1 (or size (- (f32vector-length x) Xoffset))))
       (sicopy size1 x y: out offsetX: Xoffset offsetY: Yoffset)))
+
+
+  ;;; ==================================================================
+  ;;; Operations protocol
+  ;;;
+  ;;; The arithmetic, matrix, activation and normalization functions
+  ;;; above work on strict tensors.  Other kinds of tensor (the lazy
+  ;;; tensors of nanograd-array-morphisms) provide their own versions as
+  ;;; methods of the YASOS operations below.  Each public function, for
+  ;;; example add, runs the strict code when every tensor argument is
+  ;;; strict.  Otherwise it calls the operation on the first tensor
+  ;;; argument that is not strict, passing all the original arguments
+  ;;; in their original order, so a method sees the same arguments as
+  ;;; the strict function.  An operation without a method for that kind
+  ;;; signals an error rather than reading the tensor's data eagerly,
+  ;;; which would cut it off from its graph.
+  ;;; ==================================================================
+
+  (define (non-strict-tensor? x)
+    (and (tensor? x) (not (strict-tensor? x))))
+
+  (define (dispatching-tensor . args)
+    "The first argument in ARGS that is a tensor but not a strict tensor."
+    (find non-strict-tensor? args))
+
+  (define (require-strict-tensors who . args)
+    "Signals an error when an argument in ARGS is a tensor that is not
+     strict.  Functions that read tensor data directly and have no version
+     for other kinds of tensor call it, so that such a tensor is not
+     realized eagerly and cut off from its graph."
+    (for-each (lambda (x)
+                (when (non-strict-tensor? x)
+                  (error who "expects strict tensors; there is no version for this kind of tensor"
+                         (tensor-shape x))))
+              args))
+
+  (define (no-method who t)
+    (error who "operation not provided by this kind of tensor" t))
+
+  (define-operation (tensor-add t a b) (no-method 'add t))
+  (define-operation (tensor-sub t a b) (no-method 'sub t))
+  (define-operation (tensor-mul t a b) (no-method 'mul t))
+  (define-operation (tensor-matmul t a b) (no-method 'matmul-op t))
+  (define-operation (tensor-scale t x scalar) (no-method 'scale-op t))
+  (define-operation (tensor-relu t x) (no-method 'relu t))
+  (define-operation (tensor-tanh t x) (no-method 'tanh-op t))
+  (define-operation (tensor-sigmoid t x) (no-method 'sigmoid t))
+  (define-operation (tensor-gelu t x) (no-method 'gelu t))
+  (define-operation (tensor-silu t x) (no-method 'silu t))
+  (define-operation (tensor-softmax t . arguments) (no-method 'softmax t))
+  (define-operation (tensor-log-softmax t . arguments) (no-method 'log-softmax t))
+  (define-operation (tensor-rmsnorm t . arguments) (no-method 'rmsnorm t))
+  (define-operation (tensor-slice t x start length) (no-method 'slice-tensor t))
+
+  (define (both-strict? a b)
+    (and (strict-tensor? a) (strict-tensor? b)))
+
+  (define (add a b)
+    "Element-wise sum of A and B, tensors with the same number of
+     elements; the result has the shape of A."
+    (if (both-strict? a b)
+        (strict-add a b)
+        (tensor-add (dispatching-tensor a b) a b)))
+
+  (define (sub a b)
+    "Element-wise difference A - B, as add."
+    (if (both-strict? a b)
+        (strict-sub a b)
+        (tensor-sub (dispatching-tensor a b) a b)))
+
+  (define (mul a b)
+    "Element-wise product of A and B, as add."
+    (if (both-strict? a b)
+        (strict-mul a b)
+        (tensor-mul (dispatching-tensor a b) a b)))
+
+  (define (matmul-op a b)
+    "Matrix product of A and B: matrix times matrix, or matrix times
+     vector."
+    (if (both-strict? a b)
+        (strict-matmul-op a b)
+        (tensor-matmul (dispatching-tensor a b) a b)))
+
+  (define (scale-op tensor scalar)
+    "TENSOR times the number SCALAR."
+    (if (strict-tensor? tensor)
+        (strict-scale-op tensor scalar)
+        (tensor-scale tensor tensor scalar)))
+
+  (define (relu x)
+    "Rectified linear unit, max(x, 0), element-wise."
+    (if (strict-tensor? x) (strict-relu x) (tensor-relu x x)))
+
+  (define (tanh-op x)
+    "Hyperbolic tangent, element-wise."
+    (if (strict-tensor? x) (strict-tanh-op x) (tensor-tanh x x)))
+
+  (define (sigmoid x)
+    "Logistic function 1 / (1 + exp(-x)), element-wise."
+    (if (strict-tensor? x) (strict-sigmoid x) (tensor-sigmoid x x)))
+
+  (define (gelu x)
+    "GeLU with the tanh approximation, element-wise."
+    (if (strict-tensor? x) (strict-gelu x) (tensor-gelu x x)))
+
+  (define (silu x)
+    "SiLU (swish), x sigmoid(x), element-wise."
+    (if (strict-tensor? x) (strict-silu x) (tensor-silu x x)))
+
+  (define (softmax x . options)
+    "Softmax of X along an axis; the keyword axis: selects it (default
+     -1, the last)."
+    (if (strict-tensor? x)
+        (apply strict-softmax x options)
+        (apply tensor-softmax x x options)))
+
+  (define (log-softmax x . options)
+    "Logarithm of the softmax of X along an axis, computed stably; the
+     keyword axis: selects it (default -1)."
+    (if (strict-tensor? x)
+        (apply strict-log-softmax x options)
+        (apply tensor-log-softmax x x options)))
+
+  (define (slice-tensor tensor start length)
+    "The LENGTH entries of TENSOR along its first axis from START, a
+     tensor of shape (length, ...)."
+    (if (strict-tensor? tensor)
+        (strict-slice-tensor tensor start length)
+        (tensor-slice tensor tensor start length)))
+
+  (define (rmsnorm x weight . options)
+    "RMSNorm of every vector of X along its last axis, times WEIGHT:
+     x / sqrt(mean(x^2) + epsilon) * weight.  The keyword epsilon: is
+     the epsilon (default 1e-5)."
+    (if (both-strict? x weight)
+        (apply strict-rmsnorm x weight options)
+        (apply tensor-rmsnorm (dispatching-tensor x weight) x weight options)))
 
 ) ;; end module
