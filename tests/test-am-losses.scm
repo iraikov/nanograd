@@ -3,7 +3,7 @@
 ;;; The lazy losses of nanograd-array-morphisms against the strict ones
 ;;; of nanograd-autograd, through compiled functions: softmax
 ;;; cross-entropy with one-hot targets or class indices, row weights and
-;;; each reduction; binary cross-entropy on logits; and the in-graph
+;;; each reduction; stablemax cross-entropy; binary cross-entropy on logits; and the in-graph
 ;;; check that the target class attains the row maximum.
 
 (import scheme (chicken base) (chicken format))
@@ -154,6 +154,51 @@
       (same-loss? f x '()
                   (lambda (x) (cross-entropy-loss x (constant-of classes-a '(5)) from-logits: #t
                                                   reduction: 'sum))))))
+
+;;;; ============================================================
+;;;; Stablemax cross-entropy
+;;;; ============================================================
+
+(test-group "stablemax cross-entropy against the strict loss"
+  (let ((x (tensor-of '(5 4) 0.1 scale: 2.5))
+        ;; logits on both sides of 0, and exactly 0
+        (x0 (make-base-tensor (f64vector -2.0 0.0 1.5 -0.5  3.0 -1.0 0.25 0.0  -4.0 -3.0 2.0 1.0
+                                         0.0 0.0 0.0 0.0  7.0 -7.0 0.5 -0.5)
+                              '(5 4) 'f64 #t))
+        (smax (lambda (reduction)
+                (loss-function (lambda (x args)
+                                 (am-stablemax-cross-entropy-loss x (arg args 't) weights: (arg args 'w)
+                                                                  reduction: reduction))))))
+    (test-assert "class indices, mean"
+      (same-loss? (loss-function (lambda (x args) (am-stablemax-cross-entropy-loss x (arg args 't))))
+                  x `((t . ,(constant-of classes-a '(5))))
+                  (lambda (x) (stablemax-cross-entropy-loss x (constant-of classes-a '(5))))))
+    (test-assert "one-hot targets, mean"
+      (same-loss? (loss-function (lambda (x args) (am-stablemax-cross-entropy-loss x (arg args 't))))
+                  x `((t . ,(one-hot classes-a 4)))
+                  (lambda (x) (stablemax-cross-entropy-loss x (one-hot classes-a 4)))))
+    (for-each
+     (lambda (reduction)
+       (test-assert (sprintf "class indices, row weights, ~a" reduction)
+         (same-loss? (smax reduction)
+                     x `((t . ,(constant-of classes-a '(5))) (w . ,(constant-of weights-a '(5))))
+                     (lambda (x) (stablemax-cross-entropy-loss x (constant-of classes-a '(5))
+                                                               reduction: reduction
+                                                               mask: (list->f64vector weights-a))))))
+     '(mean sum))
+    (test-assert "logits at and around 0: values and gradients"
+      (same-loss? (smax 'sum)
+                  x0 `((t . ,(constant-of classes-b '(5))) (w . ,(constant-of weights-b '(5))))
+                  (lambda (x) (stablemax-cross-entropy-loss x (constant-of classes-b '(5))
+                                                            reduction: 'sum
+                                                            mask: (list->f64vector weights-b)))))
+    (test-assert "softmax and stablemax differ"
+      (let ((f (loss-function (lambda (x args) (am-stablemax-cross-entropy-loss x (arg args 't))))))
+        (let-values (((outs grads) (am-function-call f `((x . ,x) (t . ,(constant-of classes-a '(5)))))))
+          (> (abs (- (car (values-of (arg outs 'loss)))
+                     (car (values-of (cross-entropy-loss (copy-of x) (constant-of classes-a '(5))
+                                                         from-logits: #t)))))
+             1e-3))))))
 
 ;;;; ============================================================
 ;;;; Binary cross-entropy on logits

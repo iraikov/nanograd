@@ -35,7 +35,7 @@
    add sub mul div safe-div
    
    ;; BLAS-based operations
-   matmul-op dot-op scale-op
+   matmul-op batched-matmul dot-op scale-op
    
    ;; Activation functions
    relu tanh-op sigmoid
@@ -47,6 +47,7 @@
    ;; Loss functions
    mse-loss cross-entropy-loss
    binary-cross-entropy-with-logits
+   stablemax-cross-entropy-loss
 
    ;; Reduction operators
    reduce-tensor
@@ -2668,6 +2669,119 @@
                (list logits)))
             loss-tensor))))
 
+  ;; The stablemax transform of one logit, x + 1 for x >= 0 and
+  ;; 1 / (1 - x) below, and its derivative divided by its value,
+  ;; 1 / (1 + |x|).
+  (define (stablemax-s x) (if (>= x 0.0) (+ x 1.0) (/ 1.0 (- 1.0 x))))
+  (define (stablemax-ds/s x) (/ 1.0 (+ 1.0 (abs x))))
+
+  (define (stablemax-cross-entropy-loss pred target #!key (reduction 'mean) (mask #f))
+    "Cross-entropy of the rows of PRED (batch_size, n_classes), or of a
+     single row (n_classes), under stablemax instead of softmax.
+
+     Stablemax maps a logit x to s(x) = x + 1 for x >= 0 and 1 / (1 - x)
+     for x < 0, and the probability of class j to s(x_j) / sum_k s(x_k).
+     Unlike exp, s grows linearly, so the probabilities cannot saturate
+     and the loss does not drive logits towards infinity.  The loss of a
+     row with class c is -log s(x_c) + log sum_k s(x_k); with a one-hot
+     or soft target t it is -sum_j t_j log p_j.  The gradient with
+     respect to x_j is (m p_j - t_j) / (1 + |x_j|), m = sum_j t_j.  The
+     loss is computed in double precision.
+
+     TARGET is one-hot or soft, with the shape of PRED, or the class of
+     each row: shape (batch_size), or (1) for a single row.  REDUCTION
+     'mean (the default) averages over rows, 'sum adds them.  MASK, for
+     2-D PRED, gives per-row weights as for cross-entropy-loss: weight 0
+     removes a row, and with 'mean the weighted sum is divided by the
+     total weight (0 when the total weight is 0).
+
+     Returns a loss tensor of shape (1)."
+    (assert (eq? (tensor-dtype pred) (tensor-dtype target)))
+    (let* ((dtype (tensor-dtype pred))
+           (pred-shape (tensor-shape pred))
+           (single? (= (length pred-shape) 1))
+           (rows (if single? 1 (car pred-shape)))
+           (n-classes (if single? (car pred-shape) (cadr pred-shape)))
+           (target-shape (tensor-shape target))
+           (one-hot? (equal? target-shape pred-shape))
+           (requires-grad? (tensor-requires-grad? pred)))
+      (unless (<= 1 (length pred-shape) 2)
+        (error 'stablemax-cross-entropy-loss "predictions must be 1-D or 2-D" pred-shape))
+      (when (and mask single?)
+        (error 'stablemax-cross-entropy-loss "mask requires 2-D predictions" pred-shape))
+      (unless (or one-hot?
+                  (equal? target-shape (if single? '(1) (list rows))))
+        (error 'stablemax-cross-entropy-loss
+               (format #f "Target shape ~A incompatible with pred shape ~A"
+                       target-shape pred-shape)))
+      (let* ((x (tensor-data pred))
+             (t (tensor-data target))
+             (n (* rows n-classes))
+             (weights (and mask (loss-weights mask rows 'stablemax-cross-entropy-loss)))
+             (row-weight (if weights (lambda (b) (f64vector-ref weights b)) (lambda (b) 1.0)))
+             (scale (case reduction
+                      ((mean) (let ((total (if weights
+                                               (f64vector-total weights)
+                                               (exact->inexact rows))))
+                                (if (> total 0.0) (/ 1.0 total) 0.0)))
+                      ((sum) 1.0)
+                      (else (error 'stablemax-cross-entropy-loss
+                                   "Unknown reduction" reduction))))
+             (xref (lambda (i) (with-dtype dtype (elt-ref x i))))
+             ;; Target weight of class j in row b
+             (tref (if one-hot?
+                       (lambda (b j) (with-dtype dtype (elt-ref t (+ (* b n-classes) j))))
+                       (lambda (b j)
+                         (if (= j (inexact->exact (with-dtype dtype (elt-ref t b)))) 1.0 0.0))))
+             ;; Sum of s over each row that counts
+             (totals (let ((v (make-f64vector rows 0.0)))
+                       (do ((b 0 (+ b 1))) ((= b rows) v)
+                         (unless (= (row-weight b) 0.0)
+                           (do ((j 0 (+ j 1))
+                                (s 0.0 (+ s (stablemax-s (xref (+ (* b n-classes) j))))))
+                               ((= j n-classes) (f64vector-set! v b s)))))))
+             ;; Loss of row b, without its weight
+             (row-loss
+              (lambda (b)
+                (let ((log-total (log (f64vector-ref totals b))))
+                  (do ((j 0 (+ j 1))
+                       (l 0.0 (let ((tj (tref b j)))
+                                (if (= tj 0.0)
+                                    l
+                                    (+ l (* tj (- log-total
+                                                  (log (stablemax-s
+                                                        (xref (+ (* b n-classes) j)))))))))))
+                      ((= j n-classes) l)))))
+             (loss-value
+              (do ((b 0 (+ b 1))
+                   (sum 0.0 (let ((w (row-weight b)))
+                              ;; A masked row may hold any target value
+                              (if (= w 0.0) sum (+ sum (* w (row-loss b)))))))
+                  ((= b rows) (* scale sum))))
+             (loss-tensor (make-base-tensor (with-dtype dtype (vec0 loss-value))
+                                            '(1) dtype requires-grad?)))
+        (when requires-grad?
+          (set-backward-fn!
+           loss-tensor
+           (lambda ()
+             (let ((g (with-dtype dtype (vec n 0.0))))
+               (do ((b 0 (+ b 1))) ((= b rows))
+                 (let ((w (row-weight b)))
+                   (unless (= w 0.0)
+                     (let ((total (f64vector-ref totals b))
+                           (mass (do ((j 0 (+ j 1)) (s 0.0 (+ s (tref b j))))
+                                     ((= j n-classes) s))))
+                       (do ((j 0 (+ j 1))) ((= j n-classes))
+                         (let* ((i (+ (* b n-classes) j))
+                                (xi (xref i)))
+                           (with-dtype dtype
+                             (elt-set! g i (* scale w (stablemax-ds/s xi)
+                                              (- (* mass (/ (stablemax-s xi) total))
+                                                 (tref b j)))))))))))
+               (add-to-grad! pred (scale-by-upstream! g loss-tensor dtype))))
+           (list pred)))
+        loss-tensor)))
+
 
   ;;; ==================================================================
   ;;; Reduction Operations (Gradient-Aware Fold)
@@ -3484,6 +3598,73 @@
     (if (both-strict? a b)
         (strict-matmul-op a b)
         (tensor-matmul (dispatching-tensor a b) a b)))
+
+  (define (batched-matmul a b)
+    "Products of matching matrices: for A (N, m, k) and B (N, k, n), the
+     (N, m, n) tensor whose matrix i is A_i B_i.  The gradients are
+     dA_i = dC_i B_i^T and dB_i = A_i^T dC_i.  Each product is one GEMM on
+     copies of the two matrices; strict tensors only."
+    (require-strict-tensors 'batched-matmul a b)
+    (assert (eq? (tensor-dtype a) (tensor-dtype b)))
+    (let ((shape-a (tensor-shape a))
+          (shape-b (tensor-shape b)))
+      (unless (and (= (length shape-a) 3) (= (length shape-b) 3)
+                   (= (car shape-a) (car shape-b))
+                   (= (caddr shape-a) (cadr shape-b)))
+        (error 'batched-matmul "expected shapes (N, m, k) and (N, k, n)" shape-a shape-b))
+      (let* ((dtype (tensor-dtype a))
+             (N (car shape-a)) (m (cadr shape-a)) (k (caddr shape-a)) (n (caddr shape-b))
+             (data-a (tensor-data a))
+             (data-b (tensor-data b))
+             (out (with-dtype dtype (vec (* N m n) 0.0)))
+             (requires-grad? (or (tensor-requires-grad? a) (tensor-requires-grad? b))))
+        ;; For each i: copies the i-th blocks of X (size sx) and Y (size
+        ;; sy) to scratch vectors, calls (PRODUCT x y z) with a zeroed
+        ;; scratch Z of size sz, and adds Z to the i-th block of RESULT.
+        (define (each-product X sx Y sy RESULT sz product)
+          (let ((x (with-dtype dtype (vec sx 0.0)))
+                (y (with-dtype dtype (vec sy 0.0)))
+                (z (with-dtype dtype (vec sz 0.0))))
+            (do ((i 0 (+ i 1))) ((= i N))
+              (with-dtype dtype
+                (copy-to x X Xoffset: (* i sx) size: sx)
+                (copy-to y Y Xoffset: (* i sy) size: sy))
+              (product x y z)
+              (with-dtype dtype
+                (do ((j 0 (+ j 1))) ((= j sz))
+                  (let ((r (+ (* i sz) j)))
+                    (elt-set! RESULT r (+ (elt-ref RESULT r) (elt-ref z j)))))))))
+        (each-product data-a (* m k) data-b (* k n) out (* m n)
+                      (lambda (x y z)
+                        (with-dtype dtype
+                          (gemm! RowMajor NoTrans NoTrans m n k 1.0 x y 0.0 z
+                                 lda: k ldb: n ldc: n))))
+        (let ((result (make-base-tensor out (list N m n) dtype requires-grad?)))
+          (when requires-grad?
+            (set-backward-fn!
+             result
+             (lambda ()
+               (let ((g (tensor-grad result)))
+                 (when (tensor-requires-grad? a)
+                   (let ((ga (with-dtype dtype (vec (* N m k) 0.0))))
+                     ;; dA_i (m, k) = dC_i (m, n) B_i^T
+                     (each-product g (* m n) data-b (* k n) ga (* m k)
+                                   (lambda (x y z)
+                                     (with-dtype dtype
+                                       (gemm! RowMajor NoTrans Trans m k n 1.0 x y 0.0 z
+                                              lda: n ldb: n ldc: k))))
+                     (add-to-grad! a ga)))
+                 (when (tensor-requires-grad? b)
+                   (let ((gb (with-dtype dtype (vec (* N k n) 0.0))))
+                     ;; dB_i (k, n) = A_i^T (k, m) dC_i (m, n)
+                     (each-product data-a (* m k) g (* m n) gb (* k n)
+                                   (lambda (x y z)
+                                     (with-dtype dtype
+                                       (gemm! RowMajor Trans NoTrans k n m 1.0 x y 0.0 z
+                                              lda: k ldb: n ldc: n))))
+                     (add-to-grad! b gb)))))
+             (list a b)))
+          result))))
 
   (define (scale-op tensor scalar)
     "TENSOR times the number SCALAR."

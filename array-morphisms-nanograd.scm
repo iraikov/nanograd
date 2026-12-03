@@ -35,6 +35,7 @@
    ;; Loss functions
    am-mse-loss
    am-cross-entropy-loss
+   am-stablemax-cross-entropy-loss
    am-binary-cross-entropy-with-logits
    am-argmax-correct
 
@@ -651,6 +652,35 @@
                     (am:var-mean weighted)))
         (else (error who "reduction must be mean, sum or none" reduction)))))
 
+  (define (rows-cross-entropy who p lp targets weights reduction)
+    "The cross-entropy of the rows of the logits variable P (rows, C)
+     whose log-probabilities are the variable LP, with TARGETS, WEIGHTS
+     and REDUCTION as for am-cross-entropy-loss, as a lazy tensor."
+    (let* ((shape (var-shape p))
+           (dt (var-dtype p))
+           (rows (car shape))
+           (target-shape (cond ((tensor? targets) (tensor-shape targets))
+                               (else (list rows))))
+           (per (cond ((equal? target-shape shape)
+                       (am:var-negate
+                        (am:var-sum (am:var* (constant-var who targets shape dt) lp) '(1))))
+                      ((member target-shape (list (list rows) (list rows 1)))
+                       (let ((ids (constant-var who targets target-shape dt)))
+                         (am:var-negate
+                          (am:var-reshape (am:var-gather-along lp (as-shape ids (list rows 1)) 1)
+                                          (list rows)))))
+                      (else (error who "targets must be one-hot (rows, C) or classes (rows)"
+                                   target-shape shape))))
+           (w (and weights (as-shape (constant-var who weights (list rows) dt) (list rows)))))
+      (get-or-make-lazy (reduce-losses who per w reduction))))
+
+  (define (logit-rows who logits)
+    "The variable of the lazy tensor LOGITS, which must be (rows, C)."
+    (let ((p (lazy-tensor-morph-variable logits)))
+      (unless (= (length (var-shape p)) 2)
+        (error who "logits must be (rows, classes)" (var-shape p)))
+      p))
+
   (define (am-cross-entropy-loss logits targets #!key (weights #f) (reduction 'mean))
     "Softmax cross-entropy of the rows of LOGITS (rows, C), a lazy tensor
      of unnormalized scores, computed stably.
@@ -666,31 +696,30 @@
      sum divided by the total weight (0 when every weight is 0); 'sum the
      (weighted) sum; 'none the (weighted) loss of each row, shape (rows).
      Targets and weights take no gradient.  The result is a lazy tensor."
-    (let* ((p (lazy-tensor-morph-variable logits))
-           (shape (var-shape p))
-           (dt (var-dtype p)))
-      (unless (= (length shape) 2)
-        (error 'am-cross-entropy-loss "logits must be (rows, classes)" shape))
-      (let* ((rows (car shape))
-             (lp (am:var- (shifted-by-max p 1)
-                          (am:var-log (am:var-sum (am:var-exp (shifted-by-max p 1)) '(1) #t))))
-             (target-shape (cond ((tensor? targets) (tensor-shape targets))
-                                 (else (list rows))))
-             (per (cond ((equal? target-shape shape)
-                         (am:var-negate
-                          (am:var-sum (am:var* (constant-var 'am-cross-entropy-loss targets shape dt) lp)
-                                      '(1))))
-                        ((member target-shape (list (list rows) (list rows 1)))
-                         (let ((ids (constant-var 'am-cross-entropy-loss targets target-shape dt)))
-                           (am:var-negate
-                            (am:var-reshape (am:var-gather-along lp (as-shape ids (list rows 1)) 1)
-                                            (list rows)))))
-                        (else (error 'am-cross-entropy-loss
-                                     "targets must be one-hot (rows, C) or classes (rows)"
-                                     target-shape shape))))
-             (w (and weights (as-shape (constant-var 'am-cross-entropy-loss weights (list rows) dt)
-                                       (list rows)))))
-        (get-or-make-lazy (reduce-losses 'am-cross-entropy-loss per w reduction)))))
+    (let* ((p (logit-rows 'am-cross-entropy-loss logits))
+           (lp (am:var- (shifted-by-max p 1)
+                        (am:var-log (am:var-sum (am:var-exp (shifted-by-max p 1)) '(1) #t)))))
+      (rows-cross-entropy 'am-cross-entropy-loss p lp targets weights reduction)))
+
+  (define (am-stablemax-cross-entropy-loss logits targets #!key (weights #f) (reduction 'mean))
+    "Stablemax cross-entropy of the rows of LOGITS (rows, C), a lazy
+     tensor: the probability of class j is s(x_j) / sum_k s(x_k), with
+     s(x) = x + 1 for x >= 0 and 1 / (1 - x) for x < 0 (see
+     stablemax-cross-entropy-loss of nanograd-autograd).  TARGETS,
+     WEIGHTS and REDUCTION as for am-cross-entropy-loss.
+
+     s is built as r + 1 / (1 + r'), with r = (x + |x|) / 2 and
+     r' = (|x| - x) / 2, so its gradient is exact at x = 0 as well.  The
+     loss is computed in the dtype of the logits."
+    (let* ((p (logit-rows 'am-stablemax-cross-entropy-loss logits))
+           (dt (var-dtype p))
+           (half (scalar-var 0.5 dt))
+           (one (scalar-var 1.0 dt))
+           (a (am:var-abs p))
+           (s (am:var+ (am:var* half (am:var+ p a))
+                       (am:var/ one (am:var+ one (am:var* half (am:var- a p))))))
+           (lp (am:var- (am:var-log s) (am:var-log (am:var-sum s '(1) #t)))))
+      (rows-cross-entropy 'am-stablemax-cross-entropy-loss p lp targets weights reduction)))
 
   (define (am-binary-cross-entropy-with-logits logits targets #!key (weights #f) (reduction 'mean))
     "Binary cross-entropy on the lazy tensor LOGITS, element by element:
