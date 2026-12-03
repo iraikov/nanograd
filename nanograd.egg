@@ -9,7 +9,7 @@
 
  ; A list of eggs nanograd depends on.
  (dependencies test srfi-1 srfi-69
-               mathh vector-lib yasos blas cbor random-mtzig array-morphisms)
+               mathh vector-lib yasos blas cbor random-mtzig (array-morphisms "3.1"))
 
  (author "Ivan Raikov")
 
