@@ -723,4 +723,108 @@
   (test-assert "registrations removed"
     (not (or (optimizer-kernel 'adamw 'f32) (optimizer-kernel 'adam 'f32)))))
 
+;;; ==================================================================
+;;; Saving and Restoring Optimizer State
+;;; ==================================================================
+
+;; A copy of the buffers returned by optimizer-buffers, as a checkpoint
+;; would hold them.
+(define (copy-buffers buffers)
+  (map (lambda (entry)
+         (map (lambda (b) (cons (car b) (f64vector->list (cdr b)))) entry))
+       buffers))
+
+(define (lists->buffers copied)
+  (map (lambda (entry)
+         (map (lambda (b) (cons (car b) (list->f64vector (cdr b)))) entry))
+       copied))
+
+;; Runs MAKE-OPT for three steps, restores a fresh optimizer over a copy
+;; of the parameter from the saved state, and runs both for two more
+;; steps.  Returns the two parameter vectors, which must be equal.
+(define (resume-matches make-opt)
+  (let* ((w1 (make-tensor64 (f64vector 1.0 -2.0 0.5) '(3)))
+         (opt1 (make-opt w1))
+         (g1 (f64vector 0.3 -0.1 0.7))
+         (g2 (f64vector -0.2 0.4 0.05)))
+    (run-steps! opt1 w1 g1 3)
+    (let* ((state (optimizer-state opt1))
+           (saved (copy-buffers (optimizer-buffers opt1)))
+           (w2 (make-tensor64 (list->f64vector (f64vector->list (tensor-data w1))) '(3)))
+           (opt2 (make-opt w2)))
+      (load-optimizer-state! opt2 state (lists->buffers saved))
+      (run-steps! opt1 w1 g2 2)
+      (run-steps! opt2 w2 g2 2)
+      (list (f64vector->list (tensor-data w1))
+            (f64vector->list (tensor-data w2))))))
+
+(test-group "Optimizer State - Buffers"
+  (let ((w (make-tensor64 (f64vector 1.0 2.0) '(2))))
+    (test "Adam buffers are m and v" '((m v))
+          (map (lambda (e) (map car e)) (optimizer-buffers (make-adam (list w)))))
+    (test "plain SGD has no buffers" '(())
+          (optimizer-buffers (make-sgd (list w))))
+    (test "SGD with momentum keeps a velocity" '((velocity))
+          (map (lambda (e) (map car e))
+               (optimizer-buffers (make-sgd (list w) momentum: 0.9))))
+    (test "RMSprop with momentum keeps two buffers" '((square-avg momentum))
+          (map (lambda (e) (map car e))
+               (optimizer-buffers (make-rmsprop (list w) momentum: 0.9))))))
+
+(test-group "Optimizer State - Resume Equals Uninterrupted Run"
+  (let ((r (resume-matches
+            (lambda (w) (make-adamw (list w) learning-rate: 0.01 beta2: 0.95
+                                    weight-decay: 0.5)))))
+    (test "AdamW" (car r) (cadr r)))
+  (let ((r (resume-matches
+            (lambda (w) (make-sgd (list w) learning-rate: 0.1 momentum: 0.9)))))
+    (test "SGD with momentum" (car r) (cadr r)))
+  (let ((r (resume-matches
+            (lambda (w) (make-rmsprop (list w) learning-rate: 0.01 momentum: 0.5)))))
+    (test "RMSprop with momentum" (car r) (cadr r)))
+  (let* ((w (make-tensor64 (f64vector 1.0 2.0) '(2)))
+         (opt (make-adam (list w) learning-rate: 0.01)))
+    (run-steps! opt w (f64vector 0.1 0.2) 4)
+    (let ((opt2 (make-adam (list (make-tensor64 (f64vector 1.0 2.0) '(2))))))
+      (load-optimizer-state! opt2 (optimizer-state opt) (optimizer-buffers opt))
+      (test "Adam step count restored" 4
+            (cdr (assq 'step (optimizer-state opt2))))
+      (test "learning rate restored" 0.01 (get-learning-rate opt2)))))
+
+(define (saved-m ser)
+  (f64vector->list (cdr (assq 'm (car (cdr (assq 'buffers ser)))))))
+
+(test-group "Optimizer State - Serializable Form"
+  (let* ((w1 (make-tensor64 (f64vector 1.0 -2.0 0.5) '(3)))
+         (make-opt (lambda (w) (make-adamw (list w) learning-rate: 0.01 weight-decay: 0.5)))
+         (opt1 (make-opt w1))
+         (g (f64vector 0.3 -0.1 0.7)))
+    (run-steps! opt1 w1 g 3)
+    (let* ((ser (optimizer->serializable opt1))
+           (m-saved (saved-m ser))
+           (w2 (make-tensor64 (list->f64vector (f64vector->list (tensor-data w1))) '(3)))
+           (opt2 (make-opt w2)))
+      (run-steps! opt1 w1 g 2)
+      (test "the saved buffers do not follow the live ones" m-saved (saved-m ser))
+      (restore-optimizer! opt2 ser)
+      (run-steps! opt2 w2 g 2)
+      (test "restoring and continuing equals an uninterrupted run"
+            (f64vector->list (tensor-data w1))
+            (f64vector->list (tensor-data w2)))
+      (test-error "restoring from other data is an error"
+                  (restore-optimizer! opt2 '((learning-rate . 0.1)))))))
+
+(test-group "Optimizer State - Mismatches Are Errors"
+  (let* ((w (make-tensor64 (f64vector 1.0 2.0) '(2)))
+         (adam (make-adam (list w)))
+         (sgd (make-sgd (list w) momentum: 0.9)))
+    (test-error "buffer names differ"
+                (load-optimizer-state! sgd (optimizer-state sgd) (optimizer-buffers adam)))
+    (test-error "parameter count differs"
+                (load-optimizer-state! adam (optimizer-state adam) '()))
+    (test-error "buffer length differs"
+                (load-optimizer-state! adam (optimizer-state adam)
+                                       (list (list (cons 'm (f64vector 0.0))
+                                                   (cons 'v (f64vector 0.0))))))))
+
 (test-exit)

@@ -27,6 +27,7 @@
 (define test-files
   '("test-autograd"
     "test-layer"
+    "test-spec"
     "test-optimizer"
     "test-losses"
     "test-training"
@@ -40,7 +41,10 @@
     "test-am-autograd"
     "test-am-layer"
     "test-am-network"
-    "test-am-ssa"))
+    "test-am-ssa"
+    "test-am-function"
+    "test-am-specs"
+    "test-am-losses"))
 
 ;; The directory holding this script, so that the suite can be run from
 ;; any working directory.

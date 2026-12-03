@@ -10,7 +10,8 @@
    
    ;; Optimizer operations
    step! get-learning-rate set-learning-rate!
-   optimizer-state
+   optimizer-state optimizer-buffers load-optimizer-state!
+   optimizer->serializable restore-optimizer!
 
    ;; Whole-vector update kernels
    register-optimizer-kernel! optimizer-kernel
@@ -82,6 +83,77 @@
   (define-operation (get-learning-rate opt))
   (define-operation (set-learning-rate! opt lr))
   (define-operation (optimizer-state opt))
+  (define-operation (optimizer-buffers opt))
+  (define-operation (load-optimizer-state! opt state buffers))
+
+  ;; Saving and restoring an optimizer.  optimizer-buffers returns one
+  ;; entry per parameter, in the order of the parameter list given to
+  ;; the constructor; each entry is an association list from buffer
+  ;; names to the live data vectors (for example ((m . m) (v . v)) for
+  ;; Adam, () for plain SGD).  optimizer-state returns the
+  ;; hyperparameters and, for Adam, the step count.  Together they
+  ;; contain the data required by a checkpoint.
+  ;;
+  ;; load-optimizer-state! copies the buffer data back and restores
+  ;; the learning rate and step count, so that training can continue.
+
+  (define (state-value state key default)
+    (let ((entry (assq key state)))
+      (if entry (cdr entry) default)))
+
+  (define (restore-buffers! parameters saved buffers-of)
+    "Copies the saved buffer vectors SAVED (a list as returned by
+     optimizer-buffers) into the live buffers of PARAMETERS, found by
+     BUFFERS-OF.  Names and lengths must agree."
+    (unless (= (length saved) (length parameters))
+      (error 'load-optimizer-state! "saved buffers are for a different number of parameters"
+             (length saved) (length parameters)))
+    (for-each
+     (lambda (param entry)
+       (let ((dtype (tensor-dtype param))
+             (live (buffers-of param)))
+         (unless (equal? (map car live) (map car entry))
+           (error 'load-optimizer-state! "saved buffer names differ"
+                  (map car entry) (map car live)))
+         (for-each
+          (lambda (l e)
+            (let* ((dst (cdr l))
+                   (src (cdr e))
+                   (n (vector-length-for-dtype dst dtype)))
+              (unless (= n (vector-length-for-dtype src dtype))
+                (error 'load-optimizer-state! "saved buffer length differs" (car l)))
+              (with-dtype dtype
+                (do ((i 0 (+ i 1))) ((= i n))
+                  (elt-set! dst i (elt-ref src i))))))
+          live entry)))
+     parameters saved))
+
+  ;; A copy of the buffer vector V, so that a saved optimizer does not
+  ;; change when training continues.
+  (define (copy-buffer v)
+    (cond ((f32vector? v) (scopy v))
+          ((f64vector? v) (dcopy v))
+          (else (error 'optimizer->serializable "unsupported buffer vector" v))))
+
+  (define (optimizer->serializable opt)
+    "The state of the optimizer OPT as an association list that can be
+     written as CBOR: (state . hyperparameters and step count) and
+     (buffers . one association list of buffer vectors per parameter).
+     The buffer vectors are copies of the live ones."
+    `((state . ,(optimizer-state opt))
+      (buffers . ,(map (lambda (entry)
+                         (map (lambda (b) (cons (car b) (copy-buffer (cdr b)))) entry))
+                       (optimizer-buffers opt)))))
+
+  (define (restore-optimizer! opt ser)
+    "Restores the optimizer OPT from SER, as produced by
+     optimizer->serializable for an optimizer of the same kind over
+     parameters of the same shapes."
+    (let ((state (assq 'state ser))
+          (buffers (assq 'buffers ser)))
+      (unless (and state buffers)
+        (error 'restore-optimizer! "not a serialized optimizer" ser))
+      (load-optimizer-state! opt (cdr state) (cdr buffers))))
 
   ;;; ==================================================================
   ;;; SGD (Stochastic Gradient Descent) Optimizer
@@ -99,6 +171,11 @@
           (use-nesterov nesterov)
           ;; Velocity buffers for momentum (hash table: tensor -> velocity)
           (velocity-buffers (make-hash-table eq?)))
+
+      (define (buffers-of param)
+        (if (> mom 0.0)
+            (list (cons 'velocity (hash-table-ref velocity-buffers param)))
+            '()))
       
       ;; Initialize velocity buffers if using momentum
       (when (> momentum 0.0)
@@ -127,6 +204,13 @@
           (momentum . ,mom)
           (weight-decay . ,wd)
           (nesterov . ,use-nesterov)))
+
+       ((optimizer-buffers self)
+        (map buffers-of parameters))
+
+       ((load-optimizer-state! self state buffers)
+        (set! lr (state-value state 'learning-rate lr))
+        (restore-buffers! parameters buffers buffers-of))
        
        ;; Perform optimization step
        ((step! self)
@@ -196,6 +280,10 @@
           (m-buffers (make-hash-table eq?))
           ;; Second moment (variance) buffers
           (v-buffers (make-hash-table eq?)))
+
+      (define (buffers-of param)
+        (list (cons 'm (hash-table-ref m-buffers param))
+              (cons 'v (hash-table-ref v-buffers param))))
       
       ;; Initialize moment buffers
       (for-each
@@ -228,6 +316,14 @@
           (weight-decay . ,wd)
           (decoupled-weight-decay . ,decoupled-weight-decay)
           (step . ,t)))
+
+       ((optimizer-buffers self)
+        (map buffers-of parameters))
+
+       ((load-optimizer-state! self state buffers)
+        (set! lr (state-value state 'learning-rate lr))
+        (set! t (state-value state 'step t))
+        (restore-buffers! parameters buffers buffers-of))
        
        ;; Perform optimization step
        ((step! self)
@@ -339,6 +435,12 @@
           (v-buffers (make-hash-table eq?))
           ;; Momentum buffers
           (m-buffers (make-hash-table eq?)))
+
+      (define (buffers-of param)
+        (cons (cons 'square-avg (hash-table-ref v-buffers param))
+              (if (> mom 0.0)
+                  (list (cons 'momentum (hash-table-ref m-buffers param)))
+                  '())))
       
       ;; Initialize buffers
       (for-each
@@ -369,6 +471,13 @@
           (epsilon . ,eps)
           (weight-decay . ,wd)
           (momentum . ,mom)))
+
+       ((optimizer-buffers self)
+        (map buffers-of parameters))
+
+       ((load-optimizer-state! self state buffers)
+        (set! lr (state-value state 'learning-rate lr))
+        (restore-buffers! parameters buffers buffers-of))
        
        ;; Perform optimization step
        ((step! self)

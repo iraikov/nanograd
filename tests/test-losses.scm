@@ -279,4 +279,80 @@
                                          (const64 '(1.0 2.0 0.0 0.0) '(4))
                                          from-logits: #t mask: (f64vector 1.0 1.0))))))
 
+;;; ==================================================================
+;;; Stablemax cross-entropy
+;;; ==================================================================
+
+;; The stablemax transform and the loss of one row, written out.
+(define (smax-s x) (if (>= x 0) (+ x 1.0) (/ 1.0 (- 1.0 x))))
+(define (smax-row-loss zs k)
+  (- (log (fold + 0.0 (map smax-s zs))) (log (smax-s (list-ref zs k)))))
+
+(test-group "Stablemax Cross-Entropy - Values"
+  (let* ((logits '(-2.0 0.0 1.5 -0.5  3.0 -1.0 0.25 0.0  -4.0 -3.0 2.0 1.0))
+         (classes '(2.0 0.0 3.0))
+         (row (lambda (r) (take (drop logits (* 4 r)) 4))))
+    (test-approximate "class indices, mean"
+      (/ (+ (smax-row-loss (row 0) 2) (smax-row-loss (row 1) 0) (smax-row-loss (row 2) 3)) 3.0)
+      (value (stablemax-cross-entropy-loss (t64 logits '(3 4)) (const64 classes '(3))))
+      tol)
+    (test-approximate "class indices, sum"
+      (+ (smax-row-loss (row 0) 2) (smax-row-loss (row 1) 0) (smax-row-loss (row 2) 3))
+      (value (stablemax-cross-entropy-loss (t64 logits '(3 4)) (const64 classes '(3))
+                                           reduction: 'sum))
+      tol)
+    (test-approximate "one-hot targets equal class indices"
+      (value (stablemax-cross-entropy-loss (t64 logits '(3 4)) (const64 classes '(3))))
+      (value (stablemax-cross-entropy-loss
+              (t64 logits '(3 4))
+              (const64 '(0 0 1 0  1 0 0 0  0 0 0 1) '(3 4))))
+      tol)
+    (test-approximate "a single row with a class index"
+      (smax-row-loss (row 1) 0)
+      (value (stablemax-cross-entropy-loss (t64 (row 1) '(4)) (const64 '(0.0) '(1))))
+      tol)
+    (test-approximate "mask: weighted mean over the rows that count"
+      (/ (+ (* 0.5 (smax-row-loss (row 0) 2)) (* 2.0 (smax-row-loss (row 2) 3))) 2.5)
+      (value (stablemax-cross-entropy-loss (t64 logits '(3 4)) (const64 classes '(3))
+                                           mask: (f64vector 0.5 0.0 2.0)))
+      tol)
+    (test-approximate "every weight 0: the loss is 0"
+      0.0
+      (value (stablemax-cross-entropy-loss (t64 logits '(3 4)) (const64 classes '(3))
+                                           mask: (f64vector 0.0 0.0 0.0)))
+      tol)
+    (test-assert "large logits stay finite"
+      (let ((l (value (stablemax-cross-entropy-loss (t64 '(1e6 -1e6 0.0) '(1 3))
+                                                    (const64 '(1.0) '(1))))))
+        (and (finite? l) (> l 10.0))))))
+
+(test-group "Stablemax Cross-Entropy - Gradients"
+  (let* ((logits '(-2.0 0.0 1.5 -0.5  3.0 -1.0 0.25 0.0))
+         (pred (t64 logits '(2 4)))
+         (loss (stablemax-cross-entropy-loss pred (const64 '(2.0 1.0) '(2)) reduction: 'sum)))
+    (backward! loss)
+    (test-assert "the gradient of a row, weighted by 1 + |x|, sums to 0"
+      (every (lambda (r)
+               (approx-equal? (fold + 0.0 (map (lambda (g x) (* g (+ 1.0 (abs x))))
+                                               (take (drop (grad-list pred) (* 4 r)) 4)
+                                               (take (drop logits (* 4 r)) 4)))
+                              0.0 1e-12))
+             '(0 1)))
+    (test-approximate "at x = 0 the gradient is (p - t) / 1"
+      (let* ((zs (take logits 4))
+             (total (fold + 0.0 (map smax-s zs))))
+        (/ (smax-s 0.0) total))
+      (list-ref (grad-list pred) 1)
+      1e-12)))
+
+(test-group "Stablemax Cross-Entropy - Argument Checks"
+  (test-assert "mask with 1-D predictions is an error"
+    (raises-error? (lambda ()
+                     (stablemax-cross-entropy-loss (t64 '(1.0 2.0 3.0) '(3)) (const64 '(1.0) '(1))
+                                                   mask: (f64vector 1.0)))))
+  (test-assert "targets of the wrong shape are an error"
+    (raises-error? (lambda ()
+                     (stablemax-cross-entropy-loss (t64 '(1.0 2.0 3.0 4.0) '(2 2))
+                                                   (const64 '(1.0 0.0 1.0) '(3)))))))
+
 (test-exit)

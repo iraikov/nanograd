@@ -1,5 +1,5 @@
 ;; Finite-difference gradient checks for transpose-tensor, layer-norm,
-;; rmsnorm and the losses.
+;; rmsnorm, batched matrix products and the losses.
 ;;
 ;; Each check builds the scalar loss L = sum(w * f(x)) for a fixed
 ;; random weight tensor w, runs backward!, and compares every analytic
@@ -183,6 +183,19 @@
                                          mask: (f64vector 0.0 1.0 1.0)))
         '((3 4)))
        1e-6))
+  (test-assert "stablemax cross-entropy, class indices, with a mask"
+    (< (max-gradient-error
+        (lambda (xs) (stablemax-cross-entropy-loss
+                      (car xs) (constant-tensor (f64vector 2.0 0.0 3.0) '(3))
+                      reduction: 'sum mask: (f64vector 1.0 0.5 2.0)))
+        '((3 4)))
+       1e-6))
+  (test-assert "stablemax cross-entropy, soft targets, mean"
+    (< (max-gradient-error
+        (lambda (xs) (stablemax-cross-entropy-loss
+                      (car xs) (constant-tensor (f64vector 0.2 0.3 0.5 0.0 0.0 1.0 0.0 0.0) '(2 4))))
+        '((2 4)))
+       1e-6))
   (test-assert "binary cross-entropy with logits, mean"
     (< (max-gradient-error
         (lambda (xs) (binary-cross-entropy-with-logits
@@ -196,6 +209,26 @@
                       reduction: 'none mask: (f64vector 1.0 0.0 2.0 1.0)))
         '((4)))
        1e-6)))
+
+(test-group "batched matrix products"
+  (let* ((a (make-tensor64 (random-f64vector 24) '(3 2 4)))
+         (b (make-tensor64 (random-f64vector 36) '(3 4 3)))
+         (c (batched-matmul a b))
+         ;; matrix i of X as a 2-D tensor
+         (matrix (lambda (x i) (reshape (slice-tensor x i 1) (cdr (tensor-shape x))))))
+    (test "shape" '(3 2 3) (tensor-shape c))
+    (test-assert "matrix i is the product of the matrices i"
+      (every (lambda (i)
+               (every (lambda (x y) (< (abs (- x y)) 1e-14))
+                      (f64vector->list (tensor-data (matmul-op (matrix a i) (matrix b i))))
+                      (take (drop (f64vector->list (tensor-data c)) (* i 6)) 6)))
+             '(0 1 2)))
+    (test-assert "finite differences in both factors"
+      (< (max-gradient-error (lambda (xs) (batched-matmul (car xs) (cadr xs)))
+                             '((3 2 4) (3 4 3)))
+         1e-6))
+    (test-assert "mismatched shapes are an error"
+      (handle-exceptions e #t (batched-matmul a a) #f))))
 
 (test-group "dense layer on a batch"
   (let* ((layer (make-dense-layer 3 2 dtype: 'f64))

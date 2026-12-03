@@ -26,12 +26,18 @@
    lazy-tensor-morph-variable
    get-or-make-lazy
 
+   ;; Operands of lazy operations
+   lazy-operand-var
+
    ;; Activation bridge
    activation-forward-am
 
    ;; Loss functions
    am-mse-loss
    am-cross-entropy-loss
+   am-stablemax-cross-entropy-loss
+   am-binary-cross-entropy-with-logits
+   am-argmax-correct
 
     ;; AM-backed layers (satisfy nanograd layer? protocol)
     make-am-dense-layer
@@ -54,13 +60,24 @@
    am-forward/ssa
    am-replay-plan-stats
    am-finalize-context!
+
+   ;; Compiled functions over tensors and variable trees
+   vars->lazy
+   make-am-function
+   am-function?
+   am-function-call
+   am-function-specializations
+   am-function-stats
+   am-function-forget!
+   am-function->op
    am-reset-context!
 
    ;; Buffer utilities
    fresh-copy-morphism)
 
   (import scheme (chicken base) (chicken random))
-  (import (only srfi-1 map filter fold for-each any every append-map filter-map iota make-list))
+  (import (only srfi-1 map filter fold for-each any every append-map filter-map iota make-list
+                      last drop-right))
   (import srfi-4)
   (import (only srfi-69 make-hash-table hash-table-ref hash-table-ref/default hash-table-set! eq?-hash))
   (import yasos)
@@ -74,7 +91,10 @@
   ;; collisions with the YASOS operations of the same name from nanograd-autograd.
   (import (prefix array-morphisms-grad am:))
   (import array-morphisms-ssa)
+  (import array-morphisms-function)
+  (import (only (chicken memory) move-memory!))
   (import nanograd-autograd)
+  (import (only nanograd-spec tree-map tree-paths tree-replace-leaves path->string))
   (import nanograd-layer)
   (import (only nanograd-optimizer step!))
 
@@ -166,15 +186,23 @@
       (concrete-array (data shape strides offset dtype alloc-id batch-axis)
         (let ((n     (shape-size shape))
               (nstrs (compute-strides shape)))
-          (if (and (= offset 0) (equal? strides nstrs) (= n (srfi4-length data dtype)))
-              data
+          (cond
+           ((and (= offset 0) (equal? strides nstrs) (= n (srfi4-length data dtype)))
+            data)
+           ((equal? strides nstrs)
+            ;; row-major inside a larger buffer: one block copy
+            (let ((fresh (allocate-typed-vector dtype n))
+                  (bytes (dtype-bytes dtype)))
+              (move-memory! data fresh (* n bytes) (* offset bytes) 0)
+              fresh))
+           (else
               (let ((fresh (allocate-typed-vector dtype n)))
                 (do ((i 0 (+ i 1)))
                     ((= i n) fresh)
                   (let* ((multi (linear-to-multi-index i shape))
                          (phys  (multi-to-linear-index multi strides offset)))
                     (typed-vector-set! fresh dtype i
-                                       (typed-vector-ref data dtype phys))))))))
+                                       (typed-vector-ref data dtype phys)))))))))
       (else (error "morphism->srfi4: realization produced non-concrete result"))))
 
   (define (srfi4->morphism vec shape dtype)
@@ -317,6 +345,27 @@
         (when (am:var-requires-grad? mv)
           (am:backward! mv)))
 
+       ;; ---- Operations protocol (nanograd-autograd, nanograd-layer) ----
+       ;; Each method receives the arguments of the public function.
+       ((tensor-add self a b) (lazy-elementwise 'add am:var+ a b))
+       ((tensor-sub self a b) (lazy-elementwise 'sub am:var- a b))
+       ((tensor-mul self a b) (lazy-elementwise 'mul am:var* a b))
+       ((tensor-matmul self a b) (lazy-matmul a b))
+       ((tensor-scale self x scalar) (lazy-scale x scalar))
+       ((tensor-relu self x) (lazy-unary 'relu am:var-relu x))
+       ((tensor-tanh self x) (lazy-unary 'tanh-op am:var-tanh x))
+       ((tensor-sigmoid self x) (lazy-unary 'sigmoid am:var-sigmoid x))
+       ((tensor-gelu self x) (lazy-unary 'gelu var-gelu x))
+       ((tensor-silu self x) (lazy-unary 'silu var-silu x))
+       ((tensor-softmax self x . options) (apply lazy-softmax x options))
+       ((tensor-log-softmax self x . options) (apply lazy-log-softmax x options))
+       ((tensor-rmsnorm self x weight . options) (apply lazy-rmsnorm x weight options))
+       ((tensor-slice self x start length) (lazy-slice x start length))
+       ((tensor-layer-norm self x gamma beta . options)
+        (apply lazy-layer-norm x gamma beta options))
+       ((tensor-dense-forward self weight bias activation input)
+        (lazy-dense-forward weight bias activation input))
+
        ;; ---- Structural operations (zero-copy) ----
        ((reshape self new-shape)
         (get-or-make-lazy (am:var-reshape mv new-shape)))
@@ -386,6 +435,168 @@
 
 
   ;;;; ================================================================
+  ;;;; Operations protocol
+  ;;;;
+  ;;;; Lazy versions of the strict operations of nanograd-autograd and
+  ;;;; nanograd-layer, the methods of make-lazy-tensor.  They take the
+  ;;;; arguments of the public functions and build array-morphisms-grad
+  ;;;; graphs; nothing is computed until the graph is realized.  A strict
+  ;;;; tensor among the operands becomes a constant of the graph when it
+  ;;;; does not require gradients (a fixed norm weight, a mask); one that
+  ;;;; requires gradients is an error, since its gradient would be lost.
+  ;;;; ================================================================
+
+  (define (operand-var who x)
+    "The morph-variable of the operand X of the operation WHO."
+    (cond ((lazy-tensor? x) (lazy-tensor-mv x))
+          ((strict-tensor? x)
+           (when (tensor-requires-grad? x)
+             (error who "a strict tensor that requires gradients cannot be an operand of a lazy operation"
+                    (tensor-shape x)))
+           (am:make-var (srfi4->morphism (tensor-data x) (list->vector (tensor-shape x))
+                                         (tensor-dtype x))
+                        #f))
+          (else (error who "not a tensor" x))))
+
+  (define (lazy-operand-var who x)
+    "The morph-variable of X as an operand of the lazy operation WHO: a
+     lazy tensor's own, or a constant holding the data of a strict tensor
+     that does not require gradients (one that does is an error)."
+    (operand-var who x))
+
+  (define (var-shape v) (vector->list (morph-shape (am:var-value v))))
+  (define (var-dtype v) (morph-dtype (am:var-value v)))
+
+  (define (scalar-var x dtype)
+    "A constant of one element, X, broadcast against any shape."
+    (am:make-var (morph-from-list (list (exact->inexact x)) '(1) dtype) #f))
+
+  (define (last-axis v) (- (length (var-shape v)) 1))
+
+  (define (operation-axis who axis v)
+    (let* ((n (length (var-shape v)))
+           (a (if (< axis 0) (+ n axis) axis)))
+      (unless (and (>= a 0) (< a n))
+        (error who "axis out of range" axis (var-shape v)))
+      a))
+
+  (define (lazy-elementwise who op a b)
+    "OP on A and B element by element.  As in the strict operations, B
+     may have another shape with the same number of elements; the result
+     has the shape of A."
+    (let* ((va (operand-var who a))
+           (vb (operand-var who b))
+           (sa (var-shape va))
+           (sb (var-shape vb)))
+      (get-or-make-lazy
+       (op va (cond ((equal? sa sb) vb)
+                    ((= (apply * sa) (apply * sb)) (am:var-reshape vb sa))
+                    (else (error who "operands differ in size" sa sb)))))))
+
+  (define (lazy-unary who f x)
+    (get-or-make-lazy (f (operand-var who x))))
+
+  (define (lazy-scale x scalar)
+    (let ((v (operand-var 'scale-op x)))
+      (get-or-make-lazy (am:var* v (scalar-var scalar (var-dtype v))))))
+
+  (define (lazy-matmul a b)
+    "Matrix times matrix, or matrix times vector."
+    (let* ((va (operand-var 'matmul-op a))
+           (vb (operand-var 'matmul-op b))
+           (sa (var-shape va))
+           (sb (var-shape vb)))
+      (get-or-make-lazy
+       (cond ((and (= (length sa) 2) (= (length sb) 2)) (am:var-matmul va vb))
+             ((and (= (length sa) 2) (= (length sb) 1))
+              (am:var-reshape (am:var-matmul va (am:var-reshape vb (list (car sb) 1)))
+                              (list (car sa))))
+             (else (error 'matmul-op "expected a matrix times a matrix or a vector" sa sb))))))
+
+  (define (var-gelu v)
+    "GeLU with the tanh approximation, as the strict gelu:
+     x / 2 (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3)))."
+    (let* ((dt (var-dtype v))
+           (inner (am:var+ v (am:var* (scalar-var 0.044715 dt) (am:var* v (am:var* v v)))))
+           (t (am:var-tanh (am:var* (scalar-var 0.7978845608028654 dt) inner))))
+      (am:var* (am:var* (scalar-var 0.5 dt) v) (am:var+ (scalar-var 1.0 dt) t))))
+
+  (define (var-silu v)
+    (am:var* v (am:var-sigmoid v)))
+
+  (define (shifted-by-max v axis)
+    "V minus its maximum along AXIS.  The maximum is a constant of the
+     graph, which leaves the gradients of softmax and log-softmax
+     unchanged, since both are invariant under such a shift."
+    (am:var- v (am:make-var (morph-reduce 'max (am:var-value v) (list axis) #t) #f)))
+
+  (define (lazy-softmax x #!key (axis -1))
+    (let* ((v (operand-var 'softmax x))
+           (ax (operation-axis 'softmax axis v))
+           (e (am:var-exp (shifted-by-max v ax))))
+      (get-or-make-lazy (am:var/ e (am:var-sum e (list ax) #t)))))
+
+  (define (lazy-log-softmax x #!key (axis -1))
+    (let* ((v (operand-var 'log-softmax x))
+           (ax (operation-axis 'log-softmax axis v))
+           (s (shifted-by-max v ax)))
+      (get-or-make-lazy
+       (am:var- s (am:var-log (am:var-sum (am:var-exp s) (list ax) #t))))))
+
+  (define (lazy-slice x start length)
+    "The LENGTH entries of X along its first axis from START: a gather
+     with the indices START .. START + LENGTH - 1, whose gradient adds back
+     into those entries."
+    (let* ((v (operand-var 'slice-tensor x))
+           (n (car (var-shape v))))
+      (unless (and (>= start 0) (> length 0) (<= (+ start length) n))
+        (error 'slice-tensor "slice out of bounds" start length n))
+      (get-or-make-lazy
+       (am:var-gather v (morph-from-list (iota length start) (list length) 's32) axis: 0))))
+
+  (define (lazy-rmsnorm x weight #!key (epsilon 1e-5))
+    (let* ((v (operand-var 'rmsnorm x))
+           (g (operand-var 'rmsnorm weight))
+           (ax (last-axis v))
+           (ms (am:var-mean (am:var* v v) (list ax) #t))
+           (rms (am:var-sqrt (am:var+ ms (scalar-var epsilon (var-dtype v))))))
+      (get-or-make-lazy (am:var* (am:var/ v rms) g))))
+
+  (define (lazy-layer-norm x gamma beta #!key (epsilon 1e-5))
+    (let* ((v (operand-var 'layer-norm x))
+           (g (operand-var 'layer-norm gamma))
+           (b (operand-var 'layer-norm beta))
+           (ax (last-axis v))
+           (d (am:var- v (am:var-mean v (list ax) #t)))
+           (var (am:var-mean (am:var* d d) (list ax) #t))
+           (sd (am:var-sqrt (am:var+ var (scalar-var epsilon (var-dtype v))))))
+      (get-or-make-lazy (am:var+ (am:var* (am:var/ d sd) g) b))))
+
+  (define (lazy-dense-forward weight bias activation input)
+    "The dense layer on every vector along the last axis of INPUT: the
+     rows are one matrix product with the transposed weight, then the
+     bias and the activation."
+    (let* ((w (operand-var 'dense-forward weight))
+           (x (operand-var 'dense-forward input))
+           (b (and bias (operand-var 'dense-forward bias)))
+           (out-dim (car (var-shape w)))
+           (in-dim (cadr (var-shape w)))
+           (shape (var-shape x)))
+      (unless (and (pair? shape) (= (last shape) in-dim))
+        (error 'dense-forward "input size mismatch" in-dim shape))
+      (let* ((rows (if (= (length shape) 2)
+                       x
+                       (am:var-reshape x (list (quotient (apply * shape) in-dim) in-dim))))
+             (y (am:var-matmul rows (am:var-transpose w '(1 0))))
+             (y (if b (am:var+ y b) y))
+             (out-shape (append (drop-right shape 1) (list out-dim))))
+        (activation-forward activation
+                            (get-or-make-lazy (if (= (length shape) 2)
+                                                  y
+                                                  (am:var-reshape y out-shape)))))))
+
+
+  ;;;; ================================================================
   ;;;; Loss functions
   ;;;; ================================================================
 
@@ -399,28 +610,173 @@
       (get-or-make-lazy
        (am:var-mean (am:var-pow (am:var- p t) two)))))
 
-  (define (am-cross-entropy-loss logits-lt target-lt)
-    "Numerically stable softmax cross-entropy.
-     logits: [batch, C] lazy tensor of unnormalized scores.
-     target: [batch, C] lazy tensor of one-hot labels.
-     Returns a scalar lazy tensor."
-    (let* ((p     (lazy-tensor-morph-variable logits-lt))
-           (t     (lazy-tensor-morph-variable target-lt))
-           (pv    (am:var-value p))
-           (dt    (morph-dtype pv))
-           ;; shift by max for numerical stability
-           (max-v (am:make-var (morph-reduce 'max pv '(1) #t) #f))
-           (shift (am:var- p max-v))
-           (exp-s (am:var-exp shift))
-           ;; log-sum-exp
-           (sum-e (am:var-sum exp-s '(1) #t))
-           (log-s (am:var-log sum-e))
-           ;; log-softmax
-           (lp    (am:var- shift log-s))
-           ;; per-sample cross-entropy
-           (per-s (am:var-sum (am:var* t lp) '(1))))
-      (get-or-make-lazy
-       (am:var-negate (am:var-mean per-s)))))
+  ;; The targets, weights and masks of the losses below take no
+  ;; gradient.  CONSTANT-VAR gives X as a variable without gradients: a
+  ;; lazy tensor under stop-gradient, a strict tensor's data, or an
+  ;; SRFI-4 vector of DTYPE elements, shaped SHAPE.
+  (define (constant-var who x shape dtype)
+    (cond ((lazy-tensor? x) (am:var-stop-gradient (lazy-tensor-mv x)))
+          ((strict-tensor? x)
+           (am:make-var (srfi4->morphism (tensor-data x) (list->vector (tensor-shape x))
+                                         (tensor-dtype x))
+                        #f))
+          ((or (f32vector? x) (f64vector? x))
+           (unless (= (srfi4-length x dtype) (apply * shape))
+             (error who "vector length differs from the expected size" (apply * shape)))
+           (am:make-var (srfi4->morphism x (list->vector shape) dtype) #f))
+          (else (error who "expected a tensor or a numeric vector" x))))
+
+  (define (as-shape v shape)
+    (if (equal? (var-shape v) shape) v (am:var-reshape v shape)))
+
+  ;; The smallest weight total that is not treated as zero.  Added to the
+  ;; total of the weights of a weighted mean, it changes no positive total
+  ;; representable next to the losses and makes a total of zero (all
+  ;; weights zero, all weighted losses zero) give a loss of zero, as the
+  ;; strict losses do.
+  (define weight-total-floor 1e-30)
+
+  (define (reduce-losses who per weights reduction)
+    "Reduces the variable PER of losses with the optional variable WEIGHTS
+     of the same shape: 'mean is the mean, or with weights the weighted sum
+     over the total weight; 'sum the (weighted) sum; 'none the (weighted)
+     losses themselves."
+    (let ((weighted (if weights (am:var* per weights) per))
+          (dt (var-dtype per)))
+      (case reduction
+        ((none) weighted)
+        ((sum) (am:var-sum weighted))
+        ((mean) (if weights
+                    (am:var/ (am:var-sum weighted)
+                             (am:var+ (am:var-sum weights) (scalar-var weight-total-floor dt)))
+                    (am:var-mean weighted)))
+        (else (error who "reduction must be mean, sum or none" reduction)))))
+
+  (define (rows-cross-entropy who p lp targets weights reduction)
+    "The cross-entropy of the rows of the logits variable P (rows, C)
+     whose log-probabilities are the variable LP, with TARGETS, WEIGHTS
+     and REDUCTION as for am-cross-entropy-loss, as a lazy tensor."
+    (let* ((shape (var-shape p))
+           (dt (var-dtype p))
+           (rows (car shape))
+           (target-shape (cond ((tensor? targets) (tensor-shape targets))
+                               (else (list rows))))
+           (per (cond ((equal? target-shape shape)
+                       (am:var-negate
+                        (am:var-sum (am:var* (constant-var who targets shape dt) lp) '(1))))
+                      ((member target-shape (list (list rows) (list rows 1)))
+                       (let ((ids (constant-var who targets target-shape dt)))
+                         (am:var-negate
+                          (am:var-reshape (am:var-gather-along lp (as-shape ids (list rows 1)) 1)
+                                          (list rows)))))
+                      (else (error who "targets must be one-hot (rows, C) or classes (rows)"
+                                   target-shape shape))))
+           (w (and weights (as-shape (constant-var who weights (list rows) dt) (list rows)))))
+      (get-or-make-lazy (reduce-losses who per w reduction))))
+
+  (define (logit-rows who logits)
+    "The variable of the lazy tensor LOGITS, which must be (rows, C)."
+    (let ((p (lazy-tensor-morph-variable logits)))
+      (unless (= (length (var-shape p)) 2)
+        (error who "logits must be (rows, classes)" (var-shape p)))
+      p))
+
+  (define (am-cross-entropy-loss logits targets #!key (weights #f) (reduction 'mean))
+    "Softmax cross-entropy of the rows of LOGITS (rows, C), a lazy tensor
+     of unnormalized scores, computed stably.
+
+     TARGETS is either one-hot, of shape (rows, C), or the class of each
+     row, of shape (rows) or (rows, 1), with integer values (s32, s64, or
+     floats that are integers); a lazy tensor, a strict tensor or, for
+     classes, an SRFI-4 vector.  A class index is read with a gather, so no
+     one-hot matrix is built.  WEIGHTS, optional, multiplies the loss of
+     each row: a tensor or an SRFI-4 vector of rows numbers.
+
+     REDUCTION 'mean gives the mean over rows, or with WEIGHTS the weighted
+     sum divided by the total weight (0 when every weight is 0); 'sum the
+     (weighted) sum; 'none the (weighted) loss of each row, shape (rows).
+     Targets and weights take no gradient.  The result is a lazy tensor."
+    (let* ((p (logit-rows 'am-cross-entropy-loss logits))
+           (lp (am:var- (shifted-by-max p 1)
+                        (am:var-log (am:var-sum (am:var-exp (shifted-by-max p 1)) '(1) #t)))))
+      (rows-cross-entropy 'am-cross-entropy-loss p lp targets weights reduction)))
+
+  (define (am-stablemax-cross-entropy-loss logits targets #!key (weights #f) (reduction 'mean))
+    "Stablemax cross-entropy of the rows of LOGITS (rows, C), a lazy
+     tensor: the probability of class j is s(x_j) / sum_k s(x_k), with
+     s(x) = x + 1 for x >= 0 and 1 / (1 - x) for x < 0 (see
+     stablemax-cross-entropy-loss of nanograd-autograd).  TARGETS,
+     WEIGHTS and REDUCTION as for am-cross-entropy-loss.
+
+     s is built as r + 1 / (1 + r'), with r = (x + |x|) / 2 and
+     r' = (|x| - x) / 2, so its gradient is exact at x = 0 as well.  The
+     loss is computed in the dtype of the logits."
+    (let* ((p (logit-rows 'am-stablemax-cross-entropy-loss logits))
+           (dt (var-dtype p))
+           (half (scalar-var 0.5 dt))
+           (one (scalar-var 1.0 dt))
+           (a (am:var-abs p))
+           (s (am:var+ (am:var* half (am:var+ p a))
+                       (am:var/ one (am:var+ one (am:var* half (am:var- a p))))))
+           (lp (am:var- (am:var-log s) (am:var-log (am:var-sum s '(1) #t)))))
+      (rows-cross-entropy 'am-stablemax-cross-entropy-loss p lp targets weights reduction)))
+
+  (define (am-binary-cross-entropy-with-logits logits targets #!key (weights #f) (reduction 'mean))
+    "Binary cross-entropy on the lazy tensor LOGITS, element by element:
+     for a logit q and a target t in [0, 1],
+       l = softplus(q) - t q,
+     with softplus(q) = m + log(exp(-m) + exp(q - m)) and m = max(q, 0)
+     held constant, which never overflows and whose gradient is exactly
+     sigmoid(q) - t.  TARGETS has the shape of LOGITS (a tensor, or an
+     SRFI-4 vector); WEIGHTS, optional, weights each element.  REDUCTION
+     'mean, 'sum or 'none as for am-cross-entropy-loss, over all elements.
+     Targets and weights take no gradient."
+    (let* ((q (lazy-tensor-morph-variable logits))
+           (shape (var-shape q))
+           (dt (var-dtype q))
+           (t (as-shape (constant-var 'am-binary-cross-entropy-with-logits targets shape dt) shape))
+           (m (am:var-stop-gradient (am:var-relu q)))
+           (softplus (am:var+ m (am:var-log (am:var+ (am:var-exp (am:var-negate m))
+                                                    (am:var-exp (am:var- q m))))))
+           (per (am:var- softplus (am:var* t q)))
+           (w (and weights
+                   (as-shape (constant-var 'am-binary-cross-entropy-with-logits weights shape dt)
+                             shape))))
+      (get-or-make-lazy (reduce-losses 'am-binary-cross-entropy-with-logits per w reduction))))
+
+  (define (am-argmax-correct logits targets)
+    "Per row of LOGITS (rows, C), a lazy tensor, 1 when the target class
+     attains the row's maximum and 0 otherwise, as a lazy tensor (rows)
+     of the logits' dtype without gradient.  TARGETS as for
+     am-cross-entropy-loss: one-hot (rows, C) or classes (rows).  A row
+     whose maximum is attained by several classes counts as correct when
+     the target is one of them."
+    (let* ((p (lazy-tensor-morph-variable logits))
+           (shape (var-shape p))
+           (dt (var-dtype p)))
+      (unless (= (length shape) 2)
+        (error 'am-argmax-correct "logits must be (rows, classes)" shape))
+      (let* ((rows (car shape))
+             (v (am:var-value p))
+             (row-max (morph-reduce 'max v '(1) #t))
+             (target-shape (if (tensor? targets) (tensor-shape targets) (list rows)))
+             (target-logit
+              (cond ((equal? target-shape shape)
+                     ;; the largest logit among the target classes of the row
+                     (let ((onehot (am:var-value (constant-var 'am-argmax-correct targets shape dt))))
+                       (morph-reduce 'max (morph+ (morph* onehot v)
+                                                  (morph* (morph- (morph-from-list '(1.0) '(1) dt) onehot)
+                                                          (morph-from-list '(-1e30) '(1) dt)))
+                                     '(1) #t)))
+                    ((member target-shape (list (list rows) (list rows 1)))
+                     (let ((ids (constant-var 'am-argmax-correct targets target-shape dt)))
+                       (morph-gather-along v (am:var-value (as-shape ids (list rows 1))) 1)))
+                    (else (error 'am-argmax-correct
+                                 "targets must be one-hot (rows, C) or classes (rows)"
+                                 target-shape shape)))))
+        (get-or-make-lazy
+         (am:var-reshape (am:make-var (morph-cast (morph>= target-logit row-max) dt) #f)
+                         (list rows))))))
 
 
   ;;;; ================================================================
@@ -1132,29 +1488,32 @@
 
 
   ;; ============================================================
-  ;; SSA-based training step (Approach B)
+  ;; SSA-based training step and forward pass
   ;;
-  ;; First call: builds the morph-variable graph via (forward model x-lt),
-  ;; compiles it to a joint forward+backward SSA program, and caches the result.
-  ;; Every call: updates the input constant for the current batch, realizes the
-  ;; joint program through ctx, applies optimizer, and returns the loss tensor.
-  ;;
-  ;; Uses a single context (no ctx-bwd), eliminating the eager/lazy boundary
-  ;; and fresh-copy overhead present in am-training-step (Approach A).
+  ;; Both are SSA functions (array-morphisms-function) that are
+  ;; evaluated in the caller's context.  The first call for a context
+  ;; builds the model's expression on the call's own arrays (the
+  ;; input, the extra inputs and the parameters are arguments, traced
+  ;; on their arrays so that the layers, which hold their parameters,
+  ;; and the loss procedure, which holds its targets, reach the same
+  ;; program constants) and compiles it; later calls bind this call's
+  ;; arrays and replay the plan.
   ;; ============================================================
 
-  ;; SSA state is keyed on the context object so each ctx gets its own
-  ;; compiled program.  This allows multiple models / batch sizes to
-  ;; coexist in the same session without recompiling on every call.
-  ;; Keyed by morphism-context-id (a gensym), which is GC-stable (interned symbol).
-  ;; Must NOT be keyed on the context object directly: CHICKEN's major GC moves
-  ;; records, invalidating eq?-hash buckets and silently triggering recompilation.
+  ;; The compiled function of each context, keyed by morphism-context-id.
   (define *ssa-state-table*
     (make-hash-table))
-  ; Each value: (list joint-prog param-const-vals input-const-val)
-  ;   joint-prog       -- ssa-program with fwd+bwd bindings
-  ;   param-const-vals -- list of (const-ref cid) for trainable parameters
-  ;   input-const-val  -- (const-ref cid) for the input batch, or #f
+
+  ;; Contexts whose compiled function has been checked after its first
+  ;; call.
+  (define *ssa-checked-table*
+    (make-hash-table))
+
+  (define (indexed-names prefix n)
+    (map (lambda (i) (string->symbol (string-append prefix (number->string i)))) (iota n)))
+
+  (define (lazy-value lt)
+    (am:var-value (lazy-tensor-morph-variable lt)))
 
   (define (am-training-step/ssa ctx optimizer model loss-fn x-lt . extra-inputs)
     "Training step using pre-compiled SSA forward+backward program.
@@ -1170,79 +1529,46 @@
      AND capture it in loss-fn so its SSA constant is found at compile time
      and updated on every replay step."
     (let* ((ctx-id (morphism-context-id ctx))
-           (params (am-parameters model)))
-      (unless (hash-table-ref/default *ssa-state-table* ctx-id #f)
-        (let* ((out-lt            (forward model x-lt))
-               (loss-lt           (loss-fn out-lt))
-               (loss-mv           (lazy-tensor-morph-variable loss-lt))
-               (fwd-prog          (morphism-to-ssa loss-mv))
-               (x-mv              (lazy-tensor-morph-variable x-lt))
-               (x-const-val       (ssa-constant-id fwd-prog (am:var-value x-mv)))
-               (p-vals            (filter-map
-                                    (lambda (p)
-                                      (ssa-constant-id fwd-prog
-                                        (am:var-value (lazy-tensor-morph-variable p))))
-                                    params))
-               (extra-const-vals  (map (lambda (ei)
-                                         (ssa-constant-id fwd-prog
-                                           (am:var-value (lazy-tensor-morph-variable ei))))
-                                       extra-inputs))
-               (loss-val          (ssa-loss-binding-val fwd-prog))
-               (joint             (begin
-                                    ;; Gradients are installed by position, so every
-                                    ;; parameter must appear in the traced program.
-                                    (unless (= (length p-vals) (length params))
-                                      (error 'am-training-step/ssa
-                                             "some model parameters do not reach the loss"
-                                             (length params) (length p-vals)))
-                                    (ssa-vjp fwd-prog p-vals loss-val))))
-          (hash-table-set! *ssa-state-table* ctx-id
-                           (list joint p-vals x-const-val extra-const-vals))))
+           (params (am-parameters model))
+           (p-names (indexed-names "param-" (length params)))
+           (e-names (indexed-names "extra-" (length extra-inputs)))
+           (f (or (hash-table-ref/default *ssa-state-table* ctx-id #f)
+                  (let ((f (make-ssa-function
+                            (lambda (args)
+                              (let* ((x (get-or-make-lazy (cdr (assq 'input args))))
+                                     (loss-lt (loss-fn (forward model x))))
+                                `((loss . ,(lazy-tensor-morph-variable loss-lt)))))
+                            wrt: p-names loss: 'loss context: ctx trace-with-arguments?: #t
+                            name: 'am-training-step/ssa)))
+                    (hash-table-set! *ssa-state-table* ctx-id f)
+                    f))))
+      (let-values (((outputs grads)
+                    (ssa-function-call
+                     f (append `((input . ,(lazy-value x-lt)))
+                               (map (lambda (n e) (cons n (lazy-value e))) e-names extra-inputs)
+                               (map (lambda (n p) (cons n (lazy-value p))) p-names params)))))
+        ;; Every parameter must appear in the traced program; checked
+        ;; after the first call, which compiled it.
+        (unless (hash-table-ref/default *ssa-checked-table* ctx-id #f)
+          (let ((unused (cdr (assq 'unused (car (ssa-function-stats f))))))
+            (when (any (lambda (n) (memq n unused)) p-names)
+              (error 'am-training-step/ssa "some model parameters do not reach the loss"
+                     (length params)
+                     (- (length params) (length (filter (lambda (n) (memq n unused)) p-names))))))
+          (hash-table-set! *ssa-checked-table* ctx-id #t))
+        ;; Install gradients into morph-variables so optimizer can read them
+        (for-each (lambda (p n)
+                    (let ((mv (lazy-tensor-morph-variable p)))
+                      (am:zero-grad! mv)
+                      (am:accumulate-grad! mv (cdr (assq n grads)))))
+                  params p-names)
+        (step! optimizer)
+        (am-zero-grad! model)
+        ;; Return loss as a lazy tensor
+        (get-or-make-lazy (am:make-var (cdr (assq 'loss outputs)) #f)))))
 
-      (let* ((state             (hash-table-ref *ssa-state-table* ctx-id))
-             (joint             (car   state))
-             (p-ids             (cadr  state))
-             (x-const-val       (caddr state))
-             (extra-const-vals  (cadddr state))
-             (x-mv              (lazy-tensor-morph-variable x-lt))
-             (x-concrete        (am:var-value x-mv)))
-        ;; Replace input constant with this step's batch
-        (when x-const-val
-          (hash-table-set! (ssa-program-constants joint)
-                           (ssa-value-id x-const-val)
-                           x-concrete))
-        ;; Replace extra-input constants (e.g. target tensor) with this step's values
-        (for-each (lambda (ecv ei)
-                    (when ecv
-                      (hash-table-set! (ssa-program-constants joint)
-                                       (ssa-value-id ecv)
-                                       (am:var-value (lazy-tensor-morph-variable ei)))))
-                  extra-const-vals extra-inputs)
-         ;; Execute joint forward+backward program
-         (let* ((results   (ssa-realize/ctx ctx joint))
-                (loss-arr  (car results))
-                (grads     (cdr results)))
-           (unless (= (length grads) (length params))
-             (error 'am-training-step/ssa
-                    "some model parameters received no gradient"
-                    (length params) (length grads)))
-           ;; Install gradients into morph-variables so optimizer can read them
-           (for-each (lambda (p g)
-                       (let ((mv (lazy-tensor-morph-variable p)))
-                         (am:zero-grad! mv)
-                         (am:accumulate-grad! mv g)))
-                     params grads)
-           ;; Finalize context after trace run, then reset for next step
-           (unless (eq? (context-mode ctx) 'replay)
-             (am-finalize-context! ctx))
-           (step! optimizer)
-           (am-zero-grad! model)
-           (am-reset-context! ctx)
-           ;; Return loss as a lazy tensor
-           (get-or-make-lazy (am:make-var loss-arr #f))))))
-
-  ;; Forward-only programs compiled by am-forward/ssa, keyed like
-  ;; *ssa-state-table*.  Each value: (list prog input-const-val input-shape).
+  ;; Forward-only functions compiled by am-forward/ssa, keyed like
+  ;; *ssa-state-table*.
   (define *ssa-forward-table*
     (make-hash-table))
 
@@ -1261,37 +1587,347 @@
      Returns the output as a lazy tensor.  Its data lives in ctx's buffer
      pool and is overwritten by the next call with the same ctx, so read it
      (with tensor-data) before calling again."
-    (let* ((ctx-id  (morphism-context-id ctx))
-           (x-mv    (lazy-tensor-morph-variable x-lt))
-           (x-morph (am:var-value x-mv))
-           (x-shape (morph-shape x-morph)))
-      (unless (hash-table-ref/default *ssa-forward-table* ctx-id #f)
-        (let* ((out-lt  (forward model x-lt))
-               (prog    (morphism-to-ssa (lazy-tensor-morph-variable out-lt)))
-               (x-const (ssa-constant-id prog x-morph)))
-          (unless x-const
-            (error 'am-forward/ssa "the model output does not depend on the input"))
-          (hash-table-set! *ssa-forward-table* ctx-id (list prog x-const x-shape))))
-      (let* ((state   (hash-table-ref *ssa-forward-table* ctx-id))
-             (prog    (car state))
-             (x-const (cadr state)))
-        (unless (equal? x-shape (caddr state))
+    (let* ((ctx-id (morphism-context-id ctx))
+           (x-morph (lazy-value x-lt))
+           (f (or (hash-table-ref/default *ssa-forward-table* ctx-id #f)
+                  (let ((f (make-ssa-function
+                            (lambda (args)
+                              (let ((out (forward model (get-or-make-lazy (cdr (assq 'input args))))))
+                                `((output . ,(lazy-tensor-morph-variable out)))))
+                            context: ctx trace-with-arguments?: #t name: 'am-forward/ssa)))
+                    (hash-table-set! *ssa-forward-table* ctx-id f)
+                    f))))
+      (let ((specs (ssa-function-specializations f)))
+        (when (and (pair? specs)
+                   (not (equal? (cadr (assq 'input (car specs))) (vector->list (morph-shape x-morph)))))
           (error 'am-forward/ssa
                  "input shape differs from the one this context was compiled for"
-                 x-shape (caddr state)))
-        (hash-table-set! (ssa-program-constants prog) (ssa-value-id x-const) x-morph)
-        (let ((out-arr (car (ssa-realize/ctx ctx prog))))
-          (unless (eq? (context-mode ctx) 'replay)
-            (am-finalize-context! ctx))
-          (am-reset-context! ctx)
-          (get-or-make-lazy (am:make-var out-arr #f))))))
+                 (morph-shape x-morph) (cadr (assq 'input (car specs))))))
+      (let-values (((outputs grads) (ssa-function-call f `((input . ,x-morph)))))
+        (unless (hash-table-ref/default *ssa-checked-table* ctx-id #f)
+          (when (memq 'input (cdr (assq 'unused (car (ssa-function-stats f)))))
+            (error 'am-forward/ssa "the model output does not depend on the input"))
+          (hash-table-set! *ssa-checked-table* ctx-id #t))
+        (get-or-make-lazy (am:make-var (cdr (assq 'output outputs)) #f)))))
+
+
+  ;;;; ================================================================
+  ;;;; Compiled functions over tensors and variable trees
+  ;;;;
+  ;;;; make-am-function wraps an SSA function (array-morphisms-function)
+  ;;;; for nanograd values.  Its arguments are strict tensors, lazy
+  ;;;; tensors with concrete values, or variable trees of nanograd-spec;
+  ;;;; a tree is passed to the compiled program as one argument per leaf,
+  ;;;; named by the argument's name and the leaf's path.  The build
+  ;;;; procedure sees lazy tensors, and lazy trees of the same names as the
+  ;;;; trees bound.  Outputs come back as strict tensors, and gradients can
+  ;;;; be written into the gradient vectors of the bound strict tensors,
+  ;;;; so that clipping, optimizers and averaging run on them unchanged.
+  ;;;; ================================================================
+
+  (define (tensor->morphism t)
+    "A concrete array over the values of tensor T: the data vector of a
+     strict tensor, shared, or the concrete value of a lazy tensor."
+    (cond ((lazy-tensor? t)
+           (let ((m (am:var-value (lazy-tensor-morph-variable t))))
+             (unless (concrete-array? m)
+               (error 'am-function-call "a lazy argument must have a concrete value"))
+             m))
+          ((tensor? t)
+           (make-morphism (tensor-data t) (tensor-shape t) (tensor-dtype t)))
+          (else (error 'am-function-call "not a tensor" t))))
+
+  (define (vars->lazy tree)
+    "The variable tree TREE (a tree of nanograd-spec, such as a vars
+     record or its params) with every tensor replaced by a lazy tensor
+     over the same data vector, so that in-place changes of either are
+     seen by both.  A lazy tensor requires grad when its tensor does."
+    (tree-map (lambda (t)
+                (get-or-make-lazy (am:make-var (tensor->morphism t) (tensor-requires-grad? t))))
+              tree))
+
+  ;; The compiled function, the predicate on argument names given as
+  ;; wrt, and, during a call, the layout of its arguments, per argument
+  ;; (root kind template leaf-names) with kind tensor or tree, and the
+  ;; flat names to differentiate.
+  (define-record-type am-function
+    (%make-am-function build options core wrt-root? layout grad-names)
+    am-function?
+    (build am-function-build)
+    (options am-function-options)        ; (max-specializations name)
+    (core am-function-core am-function-core-set!)
+    (wrt-root? am-function-wrt-root?)
+    (layout am-function-layout am-function-layout-set!)
+    (grad-names am-function-grad-names am-function-grad-names-set!))
+
+  (define (leaf-name root path)
+    (string->symbol (string-append (symbol->string root) "/" (path->string path))))
+
+  (define (as-morph-variable v)
+    (cond ((lazy-tensor? v) (lazy-tensor-morph-variable v))
+          ((am:morph-variable? v) v)
+          (else (error 'make-am-function "an output must be a lazy tensor or a morph-variable" v))))
+
+  (define (make-am-function build #!key (wrt '()) (loss #f) (cotangents '())
+                            (max-specializations #f) (context #f)
+                            (trace-with-arguments? #f) (name 'am-function))
+    "A compiled function over nanograd values (see make-ssa-function of
+     array-morphisms-function).
+
+     BUILD receives an association list from argument names to lazy
+     tensors, or, for an argument bound to a variable tree, to a lazy
+     tree of the same names; it returns an association list from output
+     names to lazy tensors (or morph-variables).
+
+     WRT lists the arguments to differentiate (or is a predicate on
+     argument names).  A tensor argument in WRT is differentiated; for a
+     tree argument in WRT, its leaves whose tensors require grad are.
+     LOSS, COTANGENTS, MAX-SPECIALIZATIONS, CONTEXT and
+     TRACE-WITH-ARGUMENTS? are as for make-ssa-function.  With
+     TRACE-WITH-ARGUMENTS?, a lazy tensor bound as an argument is the same
+     program constant as the lazy tensor itself, so BUILD may use the
+     layers of a lazy model, which hold their parameters, with those
+     parameters bound as arguments."
+    (let* ((wrt-root? (cond ((procedure? wrt) wrt)
+                            ((list? wrt) (lambda (r) (and (memq r wrt) #t)))
+                            (else (error 'make-am-function "wrt must be a list or a predicate" wrt))))
+           (self (%make-am-function build (list max-specializations trace-with-arguments? name)
+                                    #f wrt-root? '() '()))
+           (core (make-ssa-function
+                  (lambda (flat-args)
+                    (let* ((lazy-of (lambda (n) (get-or-make-lazy (cdr (assq n flat-args)))))
+                           (args (map (lambda (entry)
+                                        (let ((root (car entry))
+                                              (kind (cadr entry))
+                                              (template (caddr entry))
+                                              (names (cadddr entry)))
+                                          (cons root
+                                                (if (eq? kind 'tensor)
+                                                    (lazy-of root)
+                                                    (tree-replace-leaves template (map lazy-of names))))))
+                                      (am-function-layout self))))
+                      (map (lambda (o) (cons (car o) (as-morph-variable (cdr o))))
+                           (build args))))
+                  wrt: (lambda (n) (and (memq n (am-function-grad-names self)) #t))
+                  loss: loss cotangents: cotangents
+                  max-specializations: max-specializations context: context
+                  trace-with-arguments?: trace-with-arguments? name: name)))
+      (am-function-core-set! self core)
+      self))
+
+  (define (morphism->tensor m copy?)
+    ;; A strict tensor without gradient over the values of concrete array M.
+    (let ((data (morphism->srfi4 m))
+          (shape (vector->list (morph-shape m)))
+          (dtype (morph-dtype m)))
+      (make-base-tensor (if (and copy? (eq? data (concrete-data m)))
+                            (copy-typed-vector data dtype)
+                            data)
+                        shape dtype #f)))
+
+  (define (concrete-data m)
+    (cases array-morphism m
+      (concrete-array (data shape strides offset dtype alloc-id batch-axis) data)
+      (else #f)))
+
+  (define (copy-typed-vector v dtype)
+    (let* ((n (srfi4-length v dtype))
+           (out (allocate-typed-vector dtype n)))
+      (move-memory! v out (* n (dtype-bytes dtype)))
+      out))
+
+  (define (dtype-bytes dtype)
+    (case dtype ((f32 s32) 4) ((f64 s64) 8) (else (error "dtype-bytes: unsupported dtype" dtype))))
+
+  (define (install-grad! t g)
+    ;; Writes the gradient vector G into the gradient of the strict tensor T.
+    (let* ((dtype (tensor-dtype t))
+           (n (srfi4-length g dtype))
+           (current (tensor-grad t)))
+      (if (and current (= (srfi4-length current dtype) n))
+          (move-memory! g current (* n (dtype-bytes dtype)))
+          (set-grad! t (copy-typed-vector g dtype)))))
+
+  (define (binding-leaves b)
+    ;; The leaves of binding B as (flat-name . tensor), in tree order.
+    (let ((root (car b)) (v (cdr b)))
+      (if (tensor? v)
+          (list (cons root v))
+          (map (lambda (p) (cons (leaf-name root (car p)) (cdr p))) (tree-paths v)))))
+
+  (define (run-am-function f bindings cotangents into)
+    ;; Evaluates F; returns the outputs and the gradients as
+    ;; association lists from flat names to arrays.
+    (let* ((wrt-root? (am-function-wrt-root? f))
+           (layout
+            (map (lambda (b)
+                   (let ((root (car b)) (v (cdr b)))
+                     (if (tensor? v)
+                         (list root 'tensor #f (list root))
+                         (list root 'tree v (map car (binding-leaves b))))))
+                 bindings))
+           (grad-names
+            (append-map (lambda (b)
+                          (cond ((not (wrt-root? (car b))) '())
+                                ((tensor? (cdr b)) (list (car b)))
+                                (else (filter-map (lambda (l) (and (tensor-requires-grad? (cdr l)) (car l)))
+                                                  (binding-leaves b)))))
+                        bindings))
+           (flat (append-map (lambda (b)
+                               (map (lambda (l) (cons (car l) (tensor->morphism (cdr l))))
+                                    (binding-leaves b)))
+                             bindings)))
+      (am-function-layout-set! f layout)
+      (am-function-grad-names-set! f grad-names)
+      (dynamic-wind
+       (lambda () #f)
+       (lambda ()
+         (ssa-function-call (am-function-core f) flat
+                            cotangents: (map (lambda (c) (cons (car c) (tensor->morphism (cdr c))))
+                                             cotangents)
+                            into: (map (lambda (i) (cons (car i) (tensor-data (cdr i)))) into)))
+       (lambda ()
+         (am-function-layout-set! f '())
+         (am-function-grad-names-set! f '())))))
+
+  (define (am-function-call f bindings #!key (cotangents '()) (copy? #f) (into '())
+                            (install-grads? #f))
+    "Evaluates the compiled function F on BINDINGS, an association list from
+     argument names to strict tensors, lazy tensors with concrete values,
+     or variable trees.  Returns two values: an association list from
+     output names to strict tensors without gradients, and one from the
+     differentiated arguments to their gradients (tensors, or for a tree
+     a tree of the same names whose leaves are the gradient tensors, #f
+     for leaves not differentiated).  COTANGENTS maps the function's
+     cotangent outputs to tensors.
+
+     Output and gradient tensors share the compiled function's buffers
+     and are overwritten by its next call with the same argument shapes,
+     unless COPY? is true.  INTO maps output names to strict tensors of
+     the output's size: those outputs are written into their data
+     vectors and returned as those tensors' values.  With INSTALL-GRADS?
+     true, each gradient is also copied into the gradient vector of the
+     strict tensor it belongs to."
+    (let-values (((outs grads) (run-am-function f bindings cotangents into)))
+      (let* ((wrt-root? (am-function-wrt-root? f))
+             (grad-tensor (lambda (n)
+                            (let ((g (assq n grads)))
+                              (and g (morphism->tensor (cdr g) copy?)))))
+             (grad-result
+              (filter-map (lambda (b)
+                            (and (wrt-root? (car b))
+                                 (cons (car b)
+                                       (if (tensor? (cdr b))
+                                           (grad-tensor (car b))
+                                           (tree-replace-leaves
+                                            (cdr b) (map (lambda (l) (grad-tensor (car l)))
+                                                         (binding-leaves b)))))))
+                          bindings)))
+        (when install-grads?
+          (for-each (lambda (b)
+                      (for-each (lambda (l)
+                                  (let ((g (assq (car l) grads)))
+                                    (when (and g (strict-tensor? (cdr l)))
+                                      (install-grad! (cdr l) (morphism->srfi4 (cdr g))))))
+                                (binding-leaves b)))
+                    bindings))
+        (values (map (lambda (o)
+                       (cons (car o) (morphism->tensor (cdr o) (and copy? (not (assq (car o) into))))))
+                     outs)
+                grad-result))))
+
+  (define (am-function->op f)
+    "A procedure over strict tensors that computes F and records the
+     result in nanograd's autograd graph as a single node.
+
+     The procedure takes bindings as am-function-call does (strict
+     tensors and variable trees of strict tensors) and returns an
+     association list from F's output names to new strict tensors.  When
+     some bound tensor requires grad, the outputs require grad too, and
+     backward! through any of them reaches one node whose backward step
+     runs F's vector-Jacobian product with the gradients of all outputs
+     (zeros for an output nothing used) and adds the results to the
+     gradients of the bound tensors that require grad.
+
+     The backward step computes the forward pass again rather than
+     keeping its intermediate values, so it costs one more forward pass;
+     the bound tensors must keep their values until backward! has run.
+     Only F's build procedure, max-specializations, trace-with-arguments?
+     and name are used: the node differentiates every bound tensor that
+     requires grad, whatever F's wrt, loss and cotangents."
+    (let* ((build (am-function-build f))
+           (max-specs (car (am-function-options f)))
+           (trace? (cadr (am-function-options f)))
+           (name (caddr (am-function-options f)))
+           (grad-roots '())
+           (forward-fn (make-am-function build max-specializations: max-specs
+                                         trace-with-arguments?: trace? name: name))
+           (joint-fn (make-am-function build
+                                       wrt: (lambda (r) (and (memq r grad-roots) #t))
+                                       cotangents: 'all
+                                       max-specializations: max-specs
+                                       trace-with-arguments?: trace? name: name)))
+      (lambda (bindings)
+        (let* ((leaves (append-map (lambda (b) (map cdr (binding-leaves b))) bindings))
+               (roots (filter-map (lambda (b)
+                                    (and (any tensor-requires-grad? (map cdr (binding-leaves b)))
+                                         (car b)))
+                                  bindings)))
+          (let-values (((outs grads) (am-function-call forward-fn bindings copy?: #t)))
+            (if (null? roots)
+                outs
+                (let* ((dtype (tensor-dtype (cdar outs)))
+                       (node (make-base-tensor (allocate-typed-vector dtype 1) '(1) dtype #t))
+                       (results (map (lambda (o)
+                                       (let ((t (cdr o)))
+                                         (cons (car o)
+                                               (make-base-tensor (tensor-data t) (tensor-shape t)
+                                                                 (tensor-dtype t) #t))))
+                                     outs)))
+                  (for-each (lambda (r) (set-backward-fn! (cdr r) (lambda () #f) (list node)))
+                            results)
+                  (set-backward-fn!
+                   node
+                   (lambda ()
+                     (set! grad-roots roots)
+                     (let-values (((o g)
+                                   (run-am-function
+                                    joint-fn bindings
+                                    (map (lambda (r)
+                                           (let ((t (cdr r)))
+                                             (cons (car r) (make-base-tensor (tensor-grad t) (tensor-shape t)
+                                                                             (tensor-dtype t) #f))))
+                                         results)
+                                    '())))
+                       (for-each (lambda (b)
+                                   (for-each (lambda (l)
+                                               (let ((gl (assq (car l) g)))
+                                                 (when (and gl (tensor-requires-grad? (cdr l)))
+                                                   (add-to-grad! (cdr l) (morphism->srfi4 (cdr gl))))))
+                                             (binding-leaves b)))
+                                 bindings)))
+                   leaves)
+                  results)))))))
+
+  (define (am-function-specializations f)
+    "The argument signatures of the specializations of F (see
+     ssa-function-specializations); tree leaves appear under their flat
+     names, root/path."
+    (ssa-function-specializations (am-function-core f)))
+
+  (define (am-function-stats f)
+    "Statistics of the specializations of F (see ssa-function-stats)."
+    (ssa-function-stats (am-function-core f)))
+
+  (define (am-function-forget! f)
+    "Drops all specializations of F."
+    (ssa-function-forget! (am-function-core f)))
 
   (define (am-replay-plan-stats ctx)
     "Return alist of (tag . count) for the SSA replay plan compiled for ctx."
-    (let* ((ctx-id (morphism-context-id ctx))
-           (state  (hash-table-ref/default *ssa-state-table* ctx-id #f)))
-      (if state
-          (replay-plan-stats (car state))
+    (let ((f (hash-table-ref/default *ssa-state-table* (morphism-context-id ctx) #f)))
+      (or (and f (pair? (ssa-function-specializations f))
+               (cdr (assq 'plan (car (ssa-function-stats f)))))
           '())))
 
 ) ; end module array-morphisms-nanograd

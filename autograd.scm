@@ -22,6 +22,12 @@
    tensor-force tensor-morphism-value
    lazy-tensor-mv
 
+   ;; Operations protocol: methods for tensor kinds other than strict
+   tensor-add tensor-sub tensor-mul tensor-matmul tensor-scale
+   tensor-relu tensor-tanh tensor-sigmoid tensor-gelu tensor-silu
+   tensor-softmax tensor-log-softmax tensor-rmsnorm tensor-slice
+   require-strict-tensors
+
    ;; Shared backward topo-sort (for lazy tensor integration)
    backward-impl!
    
@@ -29,7 +35,7 @@
    add sub mul div safe-div
    
    ;; BLAS-based operations
-   matmul-op dot-op scale-op
+   matmul-op batched-matmul dot-op scale-op
    
    ;; Activation functions
    relu tanh-op sigmoid
@@ -41,6 +47,7 @@
    ;; Loss functions
    mse-loss cross-entropy-loss
    binary-cross-entropy-with-logits
+   stablemax-cross-entropy-loss
 
    ;; Reduction operators
    reduce-tensor
@@ -369,7 +376,7 @@
   ;;; ==================================================================
 
   ;; Element-wise addition
-  (define (add a b)
+  (define (strict-add a b)
     (assert (eq? (tensor-dtype a) (tensor-dtype b)))
     (let* ((dtype (tensor-dtype a))
            (data-a (tensor-data a))
@@ -402,7 +409,7 @@
         result)))
   
   ;; Element-wise subtraction
-  (define (sub a b)
+  (define (strict-sub a b)
     (assert (eq? (tensor-dtype a) (tensor-dtype b)))
     (let* ((dtype (tensor-dtype a))
            (data-a (tensor-data a))
@@ -439,7 +446,7 @@
         result)))
 
   ;; Element-wise multiplication
-  (define (mul a b)
+  (define (strict-mul a b)
     (assert (eq? (tensor-dtype a) (tensor-dtype b)))
     (let* ((dtype (tensor-dtype a))
            (data-a (tensor-data a))
@@ -581,7 +588,7 @@
 
   ;; Matrix multiplication: C = A @ B
   ;; A: (m, k), B: (k, n), C: (m, n)
-  (define (matmul-op a b)
+  (define (strict-matmul-op a b)
     (assert (eq? (tensor-dtype a) (tensor-dtype b)))
   
     (let* ((dtype (tensor-dtype a))
@@ -782,7 +789,7 @@
 
 
   ;; Scalar multiplication
-  (define (scale-op tensor scalar)
+  (define (strict-scale-op tensor scalar)
     (let* ((dtype (tensor-dtype tensor))
            (data (tensor-data tensor))
            (n (vector-length-for-dtype data dtype))
@@ -1392,7 +1399,7 @@
   ;;; ==================================================================
 
   ;; ReLU activation
-  (define (relu tensor)
+  (define (strict-relu tensor)
     (let* ((dtype (tensor-dtype tensor))
            (data (tensor-data tensor))
            (n (vector-length-for-dtype data dtype))
@@ -1426,7 +1433,7 @@
              (list tensor)))
         result)))
 
-  (define (tanh-op tensor)
+  (define (strict-tanh-op tensor)
   "Element-wise hyperbolic tangent: tanh(x) = (e^x - e^-x)/(e^x + e^-x)
    Gradient: d/dx tanh(x) = 1 - tanh^2(x) = sech^2(x)"
   
@@ -1467,7 +1474,7 @@
   ;; Sigmoid (Logistic) Operation
   ;; ==================================================================
   
-  (define (sigmoid tensor)
+  (define (strict-sigmoid tensor)
     "Element-wise sigmoid: sigm(x) = 1 / (1 + e^-x)
      Gradient: d/dx sigm(x) = sigm(x) * (1 - sigm(x))"
     
@@ -1632,7 +1639,7 @@
 
   ;; GeLU (Gaussian Error Linear Unit): x * \Phi(x)
   ;; Using tanh approximation: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x³)))
-  (define (gelu tensor)
+  (define (strict-gelu tensor)
     "GeLU activation: x * \\Phi(x) where Phi is the standard normal CDF.
      Uses tanh approximation for efficiency.
      Gradient: \\Phi(x) + x * \\phi(x) where \\phi is the standard normal PDF"
@@ -1685,7 +1692,7 @@
       result)))
 
   ;; SiLU / Swish: x * sigmoid(x)
-  (define (silu tensor)
+  (define (strict-silu tensor)
   "SiLU (Sigmoid Linear Unit) activation, also known as Swish: x * sigmoid(x)
    Gradient: sigmoid(x) * (1 + x * (1 - sigmoid(x)))"
   
@@ -1725,7 +1732,7 @@
       result)))
 
 
-  (define (softmax x #!key (axis -1))
+  (define (strict-softmax x #!key (axis -1))
     "Softmax activation with batch support.
 
      For 1D input (n_classes,): Standard softmax
@@ -1967,7 +1974,7 @@
                          axis ndim)))))))
 
 
-  (define (log-softmax x #!key (axis -1))
+  (define (strict-log-softmax x #!key (axis -1))
     "Log-softmax with batch support: log(softmax(x))
    
      More numerically stable than computing log(softmax(x)) separately.
@@ -2662,6 +2669,119 @@
                (list logits)))
             loss-tensor))))
 
+  ;; The stablemax transform of one logit, x + 1 for x >= 0 and
+  ;; 1 / (1 - x) below, and its derivative divided by its value,
+  ;; 1 / (1 + |x|).
+  (define (stablemax-s x) (if (>= x 0.0) (+ x 1.0) (/ 1.0 (- 1.0 x))))
+  (define (stablemax-ds/s x) (/ 1.0 (+ 1.0 (abs x))))
+
+  (define (stablemax-cross-entropy-loss pred target #!key (reduction 'mean) (mask #f))
+    "Cross-entropy of the rows of PRED (batch_size, n_classes), or of a
+     single row (n_classes), under stablemax instead of softmax.
+
+     Stablemax maps a logit x to s(x) = x + 1 for x >= 0 and 1 / (1 - x)
+     for x < 0, and the probability of class j to s(x_j) / sum_k s(x_k).
+     Unlike exp, s grows linearly, so the probabilities cannot saturate
+     and the loss does not drive logits towards infinity.  The loss of a
+     row with class c is -log s(x_c) + log sum_k s(x_k); with a one-hot
+     or soft target t it is -sum_j t_j log p_j.  The gradient with
+     respect to x_j is (m p_j - t_j) / (1 + |x_j|), m = sum_j t_j.  The
+     loss is computed in double precision.
+
+     TARGET is one-hot or soft, with the shape of PRED, or the class of
+     each row: shape (batch_size), or (1) for a single row.  REDUCTION
+     'mean (the default) averages over rows, 'sum adds them.  MASK, for
+     2-D PRED, gives per-row weights as for cross-entropy-loss: weight 0
+     removes a row, and with 'mean the weighted sum is divided by the
+     total weight (0 when the total weight is 0).
+
+     Returns a loss tensor of shape (1)."
+    (assert (eq? (tensor-dtype pred) (tensor-dtype target)))
+    (let* ((dtype (tensor-dtype pred))
+           (pred-shape (tensor-shape pred))
+           (single? (= (length pred-shape) 1))
+           (rows (if single? 1 (car pred-shape)))
+           (n-classes (if single? (car pred-shape) (cadr pred-shape)))
+           (target-shape (tensor-shape target))
+           (one-hot? (equal? target-shape pred-shape))
+           (requires-grad? (tensor-requires-grad? pred)))
+      (unless (<= 1 (length pred-shape) 2)
+        (error 'stablemax-cross-entropy-loss "predictions must be 1-D or 2-D" pred-shape))
+      (when (and mask single?)
+        (error 'stablemax-cross-entropy-loss "mask requires 2-D predictions" pred-shape))
+      (unless (or one-hot?
+                  (equal? target-shape (if single? '(1) (list rows))))
+        (error 'stablemax-cross-entropy-loss
+               (format #f "Target shape ~A incompatible with pred shape ~A"
+                       target-shape pred-shape)))
+      (let* ((x (tensor-data pred))
+             (t (tensor-data target))
+             (n (* rows n-classes))
+             (weights (and mask (loss-weights mask rows 'stablemax-cross-entropy-loss)))
+             (row-weight (if weights (lambda (b) (f64vector-ref weights b)) (lambda (b) 1.0)))
+             (scale (case reduction
+                      ((mean) (let ((total (if weights
+                                               (f64vector-total weights)
+                                               (exact->inexact rows))))
+                                (if (> total 0.0) (/ 1.0 total) 0.0)))
+                      ((sum) 1.0)
+                      (else (error 'stablemax-cross-entropy-loss
+                                   "Unknown reduction" reduction))))
+             (xref (lambda (i) (with-dtype dtype (elt-ref x i))))
+             ;; Target weight of class j in row b
+             (tref (if one-hot?
+                       (lambda (b j) (with-dtype dtype (elt-ref t (+ (* b n-classes) j))))
+                       (lambda (b j)
+                         (if (= j (inexact->exact (with-dtype dtype (elt-ref t b)))) 1.0 0.0))))
+             ;; Sum of s over each row that counts
+             (totals (let ((v (make-f64vector rows 0.0)))
+                       (do ((b 0 (+ b 1))) ((= b rows) v)
+                         (unless (= (row-weight b) 0.0)
+                           (do ((j 0 (+ j 1))
+                                (s 0.0 (+ s (stablemax-s (xref (+ (* b n-classes) j))))))
+                               ((= j n-classes) (f64vector-set! v b s)))))))
+             ;; Loss of row b, without its weight
+             (row-loss
+              (lambda (b)
+                (let ((log-total (log (f64vector-ref totals b))))
+                  (do ((j 0 (+ j 1))
+                       (l 0.0 (let ((tj (tref b j)))
+                                (if (= tj 0.0)
+                                    l
+                                    (+ l (* tj (- log-total
+                                                  (log (stablemax-s
+                                                        (xref (+ (* b n-classes) j)))))))))))
+                      ((= j n-classes) l)))))
+             (loss-value
+              (do ((b 0 (+ b 1))
+                   (sum 0.0 (let ((w (row-weight b)))
+                              ;; A masked row may hold any target value
+                              (if (= w 0.0) sum (+ sum (* w (row-loss b)))))))
+                  ((= b rows) (* scale sum))))
+             (loss-tensor (make-base-tensor (with-dtype dtype (vec0 loss-value))
+                                            '(1) dtype requires-grad?)))
+        (when requires-grad?
+          (set-backward-fn!
+           loss-tensor
+           (lambda ()
+             (let ((g (with-dtype dtype (vec n 0.0))))
+               (do ((b 0 (+ b 1))) ((= b rows))
+                 (let ((w (row-weight b)))
+                   (unless (= w 0.0)
+                     (let ((total (f64vector-ref totals b))
+                           (mass (do ((j 0 (+ j 1)) (s 0.0 (+ s (tref b j))))
+                                     ((= j n-classes) s))))
+                       (do ((j 0 (+ j 1))) ((= j n-classes))
+                         (let* ((i (+ (* b n-classes) j))
+                                (xi (xref i)))
+                           (with-dtype dtype
+                             (elt-set! g i (* scale w (stablemax-ds/s xi)
+                                              (- (* mass (/ (stablemax-s xi) total))
+                                                 (tref b j)))))))))))
+               (add-to-grad! pred (scale-by-upstream! g loss-tensor dtype))))
+           (list pred)))
+        loss-tensor)))
+
 
   ;;; ==================================================================
   ;;; Reduction Operations (Gradient-Aware Fold)
@@ -2775,12 +2895,13 @@
   ;;; Utilities
   ;;; ==================================================================
 
-  (define (rmsnorm x weight #!key (epsilon 1e-5))
+  (define (strict-rmsnorm x weight #!key (epsilon 1e-5))
   "Root Mean Square Normalization with batch support.
    
    For 1D input (d_model,): Standard RMSNorm
    For 2D input (batch_size, d_model): RMSNorm applied to each batch element independently
-   
+   For input with more axes (..., d_model): RMSNorm of every vector along the last axis
+
    Formula per element: output[i] = (x[i] / RMS(x)) * weight[i]
    where RMS(x) = sqrt(mean(x^2) + epsilon)"
   
@@ -2993,9 +3114,17 @@
             
             result))))
      
+     ;; Case 3: more axes, e.g. (batch, seq_len, d_model): every
+     ;; vector along the last axis is normalized as a row of a matrix.
+     ((> ndim 2)
+      (let ((d-model (last x-shape)))
+        (reshape (rmsnorm (reshape x (list (quotient (apply * x-shape) d-model) d-model))
+                          weight epsilon: epsilon)
+                 x-shape)))
+
      (else
-      (error 'rmsnorm 
-             (format #f "RMSNorm only supports 1D or 2D inputs, got ~AD" ndim))))))
+      (error 'rmsnorm
+             (format #f "RMSNorm needs at least one axis, got ~AD" ndim))))))
   
   ; Normalized dot product (cosine similarity)
   (define (cosine-similarity a b)
@@ -3244,7 +3373,7 @@
            (total-size (apply * shape)))
       (reshape tensor (list total-size))))
 
-  (define (slice-tensor tensor start length)
+  (define (strict-slice-tensor tensor start length)
     "Extract a slice of a tensor along the first dimension.
      
      Args:
@@ -3254,7 +3383,6 @@
        
      Returns:
        Tensor with shape (length, ...)"
-    
     (let* ((dtype (tensor-dtype tensor))
            (shape (tensor-shape tensor))
            (n (car shape))
@@ -3388,5 +3516,209 @@
   (define (sblit out x #!key (Xoffset 0) (Yoffset 0) (size #f))
     (let ((size1 (or size (- (f32vector-length x) Xoffset))))
       (sicopy size1 x y: out offsetX: Xoffset offsetY: Yoffset)))
+
+
+  ;;; ==================================================================
+  ;;; Operations protocol
+  ;;;
+  ;;; The arithmetic, matrix, activation and normalization functions
+  ;;; above work on strict tensors.  Other kinds of tensor (the lazy
+  ;;; tensors of nanograd-array-morphisms) provide their own versions as
+  ;;; methods of the YASOS operations below.  Each public function, for
+  ;;; example add, runs the strict code when every tensor argument is
+  ;;; strict.  Otherwise it calls the operation on the first tensor
+  ;;; argument that is not strict, passing all the original arguments
+  ;;; in their original order, so a method sees the same arguments as
+  ;;; the strict function.  An operation without a method for that kind
+  ;;; signals an error rather than reading the tensor's data eagerly,
+  ;;; which would cut it off from its graph.
+  ;;; ==================================================================
+
+  (define (non-strict-tensor? x)
+    (and (tensor? x) (not (strict-tensor? x))))
+
+  (define (dispatching-tensor . args)
+    "The first argument in ARGS that is a tensor but not a strict tensor."
+    (find non-strict-tensor? args))
+
+  (define (require-strict-tensors who . args)
+    "Signals an error when an argument in ARGS is a tensor that is not
+     strict.  Functions that read tensor data directly and have no version
+     for other kinds of tensor call it, so that such a tensor is not
+     realized eagerly and cut off from its graph."
+    (for-each (lambda (x)
+                (when (non-strict-tensor? x)
+                  (error who "expects strict tensors; there is no version for this kind of tensor"
+                         (tensor-shape x))))
+              args))
+
+  (define (no-method who t)
+    (error who "operation not provided by this kind of tensor" t))
+
+  (define-operation (tensor-add t a b) (no-method 'add t))
+  (define-operation (tensor-sub t a b) (no-method 'sub t))
+  (define-operation (tensor-mul t a b) (no-method 'mul t))
+  (define-operation (tensor-matmul t a b) (no-method 'matmul-op t))
+  (define-operation (tensor-scale t x scalar) (no-method 'scale-op t))
+  (define-operation (tensor-relu t x) (no-method 'relu t))
+  (define-operation (tensor-tanh t x) (no-method 'tanh-op t))
+  (define-operation (tensor-sigmoid t x) (no-method 'sigmoid t))
+  (define-operation (tensor-gelu t x) (no-method 'gelu t))
+  (define-operation (tensor-silu t x) (no-method 'silu t))
+  (define-operation (tensor-softmax t . arguments) (no-method 'softmax t))
+  (define-operation (tensor-log-softmax t . arguments) (no-method 'log-softmax t))
+  (define-operation (tensor-rmsnorm t . arguments) (no-method 'rmsnorm t))
+  (define-operation (tensor-slice t x start length) (no-method 'slice-tensor t))
+
+  (define (both-strict? a b)
+    (and (strict-tensor? a) (strict-tensor? b)))
+
+  (define (add a b)
+    "Element-wise sum of A and B, tensors with the same number of
+     elements; the result has the shape of A."
+    (if (both-strict? a b)
+        (strict-add a b)
+        (tensor-add (dispatching-tensor a b) a b)))
+
+  (define (sub a b)
+    "Element-wise difference A - B, as add."
+    (if (both-strict? a b)
+        (strict-sub a b)
+        (tensor-sub (dispatching-tensor a b) a b)))
+
+  (define (mul a b)
+    "Element-wise product of A and B, as add."
+    (if (both-strict? a b)
+        (strict-mul a b)
+        (tensor-mul (dispatching-tensor a b) a b)))
+
+  (define (matmul-op a b)
+    "Matrix product of A and B: matrix times matrix, or matrix times
+     vector."
+    (if (both-strict? a b)
+        (strict-matmul-op a b)
+        (tensor-matmul (dispatching-tensor a b) a b)))
+
+  (define (batched-matmul a b)
+    "Products of matching matrices: for A (N, m, k) and B (N, k, n), the
+     (N, m, n) tensor whose matrix i is A_i B_i.  The gradients are
+     dA_i = dC_i B_i^T and dB_i = A_i^T dC_i.  Each product is one GEMM on
+     copies of the two matrices; strict tensors only."
+    (require-strict-tensors 'batched-matmul a b)
+    (assert (eq? (tensor-dtype a) (tensor-dtype b)))
+    (let ((shape-a (tensor-shape a))
+          (shape-b (tensor-shape b)))
+      (unless (and (= (length shape-a) 3) (= (length shape-b) 3)
+                   (= (car shape-a) (car shape-b))
+                   (= (caddr shape-a) (cadr shape-b)))
+        (error 'batched-matmul "expected shapes (N, m, k) and (N, k, n)" shape-a shape-b))
+      (let* ((dtype (tensor-dtype a))
+             (N (car shape-a)) (m (cadr shape-a)) (k (caddr shape-a)) (n (caddr shape-b))
+             (data-a (tensor-data a))
+             (data-b (tensor-data b))
+             (out (with-dtype dtype (vec (* N m n) 0.0)))
+             (requires-grad? (or (tensor-requires-grad? a) (tensor-requires-grad? b))))
+        ;; For each i: copies the i-th blocks of X (size sx) and Y (size
+        ;; sy) to scratch vectors, calls (PRODUCT x y z) with a zeroed
+        ;; scratch Z of size sz, and adds Z to the i-th block of RESULT.
+        (define (each-product X sx Y sy RESULT sz product)
+          (let ((x (with-dtype dtype (vec sx 0.0)))
+                (y (with-dtype dtype (vec sy 0.0)))
+                (z (with-dtype dtype (vec sz 0.0))))
+            (do ((i 0 (+ i 1))) ((= i N))
+              (with-dtype dtype
+                (copy-to x X Xoffset: (* i sx) size: sx)
+                (copy-to y Y Xoffset: (* i sy) size: sy))
+              (product x y z)
+              (with-dtype dtype
+                (do ((j 0 (+ j 1))) ((= j sz))
+                  (let ((r (+ (* i sz) j)))
+                    (elt-set! RESULT r (+ (elt-ref RESULT r) (elt-ref z j)))))))))
+        (each-product data-a (* m k) data-b (* k n) out (* m n)
+                      (lambda (x y z)
+                        (with-dtype dtype
+                          (gemm! RowMajor NoTrans NoTrans m n k 1.0 x y 0.0 z
+                                 lda: k ldb: n ldc: n))))
+        (let ((result (make-base-tensor out (list N m n) dtype requires-grad?)))
+          (when requires-grad?
+            (set-backward-fn!
+             result
+             (lambda ()
+               (let ((g (tensor-grad result)))
+                 (when (tensor-requires-grad? a)
+                   (let ((ga (with-dtype dtype (vec (* N m k) 0.0))))
+                     ;; dA_i (m, k) = dC_i (m, n) B_i^T
+                     (each-product g (* m n) data-b (* k n) ga (* m k)
+                                   (lambda (x y z)
+                                     (with-dtype dtype
+                                       (gemm! RowMajor NoTrans Trans m k n 1.0 x y 0.0 z
+                                              lda: n ldb: n ldc: k))))
+                     (add-to-grad! a ga)))
+                 (when (tensor-requires-grad? b)
+                   (let ((gb (with-dtype dtype (vec (* N k n) 0.0))))
+                     ;; dB_i (k, n) = A_i^T (k, m) dC_i (m, n)
+                     (each-product data-a (* m k) g (* m n) gb (* k n)
+                                   (lambda (x y z)
+                                     (with-dtype dtype
+                                       (gemm! RowMajor Trans NoTrans k n m 1.0 x y 0.0 z
+                                              lda: k ldb: n ldc: n))))
+                     (add-to-grad! b gb)))))
+             (list a b)))
+          result))))
+
+  (define (scale-op tensor scalar)
+    "TENSOR times the number SCALAR."
+    (if (strict-tensor? tensor)
+        (strict-scale-op tensor scalar)
+        (tensor-scale tensor tensor scalar)))
+
+  (define (relu x)
+    "Rectified linear unit, max(x, 0), element-wise."
+    (if (strict-tensor? x) (strict-relu x) (tensor-relu x x)))
+
+  (define (tanh-op x)
+    "Hyperbolic tangent, element-wise."
+    (if (strict-tensor? x) (strict-tanh-op x) (tensor-tanh x x)))
+
+  (define (sigmoid x)
+    "Logistic function 1 / (1 + exp(-x)), element-wise."
+    (if (strict-tensor? x) (strict-sigmoid x) (tensor-sigmoid x x)))
+
+  (define (gelu x)
+    "GeLU with the tanh approximation, element-wise."
+    (if (strict-tensor? x) (strict-gelu x) (tensor-gelu x x)))
+
+  (define (silu x)
+    "SiLU (swish), x sigmoid(x), element-wise."
+    (if (strict-tensor? x) (strict-silu x) (tensor-silu x x)))
+
+  (define (softmax x . options)
+    "Softmax of X along an axis; the keyword axis: selects it (default
+     -1, the last)."
+    (if (strict-tensor? x)
+        (apply strict-softmax x options)
+        (apply tensor-softmax x x options)))
+
+  (define (log-softmax x . options)
+    "Logarithm of the softmax of X along an axis, computed stably; the
+     keyword axis: selects it (default -1)."
+    (if (strict-tensor? x)
+        (apply strict-log-softmax x options)
+        (apply tensor-log-softmax x x options)))
+
+  (define (slice-tensor tensor start length)
+    "The LENGTH entries of TENSOR along its first axis from START, a
+     tensor of shape (length, ...)."
+    (if (strict-tensor? tensor)
+        (strict-slice-tensor tensor start length)
+        (tensor-slice tensor tensor start length)))
+
+  (define (rmsnorm x weight . options)
+    "RMSNorm of every vector of X along its last axis, times WEIGHT:
+     x / sqrt(mean(x^2) + epsilon) * weight.  The keyword epsilon: is
+     the epsilon (default 1e-5)."
+    (if (both-strict? x weight)
+        (apply strict-rmsnorm x weight options)
+        (apply tensor-rmsnorm (dispatching-tensor x weight) x weight options)))
 
 ) ;; end module
