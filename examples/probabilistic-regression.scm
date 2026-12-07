@@ -2,11 +2,9 @@
 ;; Neural network with uncertainty estimation
 ;; Outputs both mean prediction and aleatoric uncertainty
 
-(import (chicken blob))
 (import scheme
         (chicken base)
         (chicken format)
-        (chicken random)
         (chicken time)
         (chicken sort)
         (chicken file)
@@ -15,6 +13,7 @@
         blas
         nanograd-autograd
         nanograd-layer
+        (only nanograd-spec make-rng rng-uniform rng-integer)
         nanograd-optimizer)
 
 
@@ -28,8 +27,9 @@
                 (apply f (append (map (lambda (v) (f32vector-ref v i)) vs)
                                  (list ax))))))))
 
-(define (set-random-seed! seed)
-  (set-pseudo-random-seed! (string->blob (number->string seed))))
+;; Random generator (random-mtzig) for the data, shuffling and weight
+;; initialization; a fixed seed makes every run draw the same numbers.
+(define rng (make-rng 42))
 
 ;;; ==================================================================
 ;;; Heteroscedastic Target Function
@@ -49,12 +49,12 @@
 
 (define (generate-sample)
   "Generate sample with heteroscedastic noise"
-  (let* ((x (- (* (pseudo-random-real) 16.0) 8.0))  ; Range: [-8, 8]
+  (let* ((x (- (* (rng-uniform rng) 16.0) 8.0))  ; Range: [-8, 8]
          (y-true (target-function x))
          (sigma (noise-level x))
          ;; Box-Muller transform for Gaussian noise
-         (u1 (pseudo-random-real))
-         (u2 (pseudo-random-real))
+         (u1 (rng-uniform rng))
+         (u2 (rng-uniform rng))
          (z (* (sqrt (* -2.0 (log u1))) (cos (* 2.0 3.14159265359 u2))))
          (noise (* sigma z))
          (y (+ y-true noise)))
@@ -74,7 +74,7 @@
          (n (vector-length vec)))
     (do ((i (- n 1) (- i 1)))
         ((< i 1) (vector->list vec))
-      (let* ((j (pseudo-random-integer (+ i 1)))
+      (let* ((j (rng-integer rng (+ i 1)))
              (tmp (vector-ref vec i)))
         (vector-set! vec i (vector-ref vec j))
         (vector-set! vec j tmp)))))
@@ -208,6 +208,7 @@
     ;; Input -> First hidden layer
     (set! layers 
           (cons (make-dense-layer num-features (car hidden-sizes)
+                                 rng: rng
                                  activation: (make-relu)
                                  name: "Hidden1")
                 layers))
@@ -220,6 +221,7 @@
               (out-size (cadr sizes)))
           (set! layers
                 (cons (make-dense-layer in-size out-size
+                                       rng: rng
                                        activation: (make-relu)
                                        name: (sprintf "Hidden~A" layer-num))
                       layers))
@@ -228,6 +230,7 @@
     ;; Output layer: 2 outputs (mean and log-variance)
     (set! layers
           (cons (make-dense-layer (last hidden-sizes) 2
+                                 rng: rng
                                  activation: (make-identity)
                                  name: "Output")
                 layers))
@@ -566,8 +569,6 @@
   (printf "Probabilistic Neural Network Regression\n")
   (printf "With Uncertainty Quantification\n")
   (printf "========================================\n\n")
-  
-  (set-random-seed! 42)
   
   ;; Generate dataset
   (printf "Generating heteroscedastic dataset...\n")

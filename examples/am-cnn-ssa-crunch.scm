@@ -27,8 +27,7 @@
 ;;;   - Targets passed as extra-input to am-training-step/ssa
 ;;;   - Automatic buffer reuse through morphism context
 
-(import (chicken blob))
-(import scheme (chicken base) (chicken format) (chicken random) (chicken time))
+(import scheme (chicken base) (chicken format) (chicken time))
 (import (only srfi-1 map fold take drop filter iota last))
 (import srfi-4)
 (import (chicken process-context))
@@ -43,6 +42,7 @@
 (import array-morphisms-crunch-codegen)
 (import (prefix array-morphisms-grad am:))
 (import nanograd-autograd nanograd-layer nanograd-optimizer)
+(import (only nanograd-spec make-rng rng-uniform rng-integer))
 (import nanograd-array-morphisms)
 
 (define threaded-activations?
@@ -82,16 +82,20 @@
         ((= i n))
       (f32vector-set! img i
                       (+ (f32vector-ref img i)
-                         (* noise-level (- (pseudo-random-real) 0.5)))))))
+                         (* noise-level (- (rng-uniform rng) 0.5)))))))
+
+;; Random generator (random-mtzig) for the data, shuffling and weight
+;; initialization; a fixed seed makes every run draw the same numbers.
+(define rng (make-rng 42))
 
 (define (generate-vertical-lines)
   "Generate image with vertical lines (Class 0)"
   (let ((img (make-blank-image)))
     ;; Add 3-5 vertical lines
-    (let ((num-lines (+ 3 (pseudo-random-integer 3))))
+    (let ((num-lines (+ 3 (rng-integer rng 3))))
       (do ((line 0 (+ line 1)))
           ((= line num-lines))
-        (let ((x (pseudo-random-integer image-size)))
+        (let ((x (rng-integer rng image-size)))
           ;; Draw vertical line with some width
           (do ((y 0 (+ y 1)))
               ((= y image-size))
@@ -107,10 +111,10 @@
 (define (generate-horizontal-lines)
   "Generate image with horizontal lines (Class 1)"
   (let ((img (make-blank-image)))
-    (let ((num-lines (+ 3 (pseudo-random-integer 3))))
+    (let ((num-lines (+ 3 (rng-integer rng 3))))
       (do ((line 0 (+ line 1)))
           ((= line num-lines))
-        (let ((y (pseudo-random-integer image-size)))
+        (let ((y (rng-integer rng image-size)))
           (do ((x 0 (+ x 1)))
               ((= x image-size))
             (do ((dy -1 (+ dy 1)))
@@ -125,10 +129,10 @@
 (define (generate-diagonal-lr)
   "Generate image with diagonal lines top-left to bottom-right (Class 2)"
   (let ((img (make-blank-image)))
-    (let ((num-lines (+ 2 (pseudo-random-integer 2))))
+    (let ((num-lines (+ 2 (rng-integer rng 2))))
       (do ((line 0 (+ line 1)))
           ((= line num-lines))
-        (let ((offset (- (pseudo-random-integer (* 2 image-size)) image-size)))
+        (let ((offset (- (rng-integer rng (* 2 image-size)) image-size)))
           (do ((i 0 (+ i 1)))
               ((= i image-size))
             (let ((x i)
@@ -148,10 +152,10 @@
 (define (generate-diagonal-rl)
   "Generate image with diagonal lines top-right to bottom-left (Class 3)"
   (let ((img (make-blank-image)))
-    (let ((num-lines (+ 2 (pseudo-random-integer 2))))
+    (let ((num-lines (+ 2 (rng-integer rng 2))))
       (do ((line 0 (+ line 1)))
           ((= line num-lines))
-        (let ((offset (pseudo-random-integer (* 2 image-size))))
+        (let ((offset (rng-integer rng (* 2 image-size))))
           (do ((i 0 (+ i 1)))
               ((= i image-size))
             (let ((x (- image-size 1 i))
@@ -193,7 +197,7 @@
          (n (vector-length vec)))
     (do ((i (- n 1) (- i 1)))
         ((< i 1) (vector->list vec))
-      (let* ((j (pseudo-random-integer (+ i 1)))
+      (let* ((j (rng-integer rng (+ i 1)))
              (tmp (vector-ref vec i)))
         (vector-set! vec i (vector-ref vec j))
         (vector-set! vec j tmp)))))
@@ -285,6 +289,7 @@
    (list
     ;; Conv block 1: 1 -> 16 channels, 28x28 -> 28x28
     (make-am-conv2d-layer 1 16 3
+                          rng: rng
                           stride: 1
                           padding: 1
                           activation: (make-relu)
@@ -292,6 +297,7 @@
     
     ;; Conv block 2: 16 -> 32 channels, 28x28 -> 14x14
     (make-am-conv2d-layer 16 32 3
+                          rng: rng
                           stride: 2
                           padding: 1
                           activation: (make-relu)
@@ -299,6 +305,7 @@
     
     ;; Conv block 3: 32 -> 64 channels, 14x14 -> 7x7
     (make-am-conv2d-layer 32 64 3
+                          rng: rng
                           stride: 2
                           padding: 1
                           activation: (make-relu)
@@ -309,11 +316,13 @@
     
     ;; Dense block 1: 3136 -> 128
     (make-am-dense-layer (* 64 7 7) 128
+                         rng: rng
                          activation: (make-relu)
                          dtype: 'f32)
     
     ;; Output layer: 128 -> 4
     (make-am-dense-layer 128 num-classes
+                         rng: rng
                          activation: (make-identity)
                          dtype: 'f32))))
 
@@ -437,9 +446,6 @@
               (crunch-thread-count) (crunch-thread-min-chunk))
       (printf "Activations: crunch, single thread\n\n"))
   (printf "Code generation: ~A\n\n" (if (crunch-codegen) "on" "off"))
-  
-  ;; Set random seed
-  (set-pseudo-random-seed! (string->blob (number->string 42)))
   
   ;; Generate dataset
   (printf "Generating dataset...\n")
