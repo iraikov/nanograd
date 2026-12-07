@@ -75,7 +75,7 @@
    ;; Buffer utilities
    fresh-copy-morphism)
 
-  (import scheme (chicken base) (chicken random))
+  (import scheme (chicken base))
   (import (only srfi-1 map filter fold for-each any every append-map filter-map iota make-list
                       last drop-right))
   (import srfi-4)
@@ -94,7 +94,8 @@
   (import array-morphisms-function)
   (import (only (chicken memory) move-memory!))
   (import nanograd-autograd)
-  (import (only nanograd-spec tree-map tree-paths tree-replace-leaves path->string))
+  (import (only nanograd-spec tree-map tree-paths tree-replace-leaves path->string
+                            rng-normal))
   (import nanograd-layer)
   (import (only nanograd-optimizer step!))
 
@@ -783,22 +784,15 @@
   ;;;; He initialization helper
   ;;;; ================================================================
 
-  (define (random-normal)
-    "Box-Muller standard normal sample."
-    (let* ((u1 (pseudo-random-real))
-           (u2 (pseudo-random-real))
-           (u1 (max u1 1e-10)))
-      (* (sqrt (* -2.0 (log u1)))
-         (cos (* 2.0 3.141592653589793 u2)))))
-
-  (define (he-init-vector n fan-in dtype)
+  (define (he-init-vector n fan-in dtype rng)
     "Allocate and He-initialize a typed vector of length n.
-     Values are ~ N(0, sqrt(2/fan_in))."
+     Values are ~ N(0, sqrt(2/fan_in)), drawn from RNG, a generator
+     from make-rng, or from the global generator when RNG is #f."
     (let* ((std (sqrt (/ 2.0 (exact->inexact fan-in))))
            (v   (allocate-typed-vector dtype n)))
       (let loop ((i 0))
         (when (< i n)
-          (typed-vector-set! v dtype i (* std (random-normal)))
+          (typed-vector-set! v dtype i (* std (rng-normal rng)))
           (loop (+ i 1))))
       v))
 
@@ -825,7 +819,7 @@
   ;;;; make-am-dense-layer
   ;;;;
   ;;;; Dense (fully connected) layer with AM-backed parameters.
-  ;;;;   W: [out-size, in-size]  He-initialized
+  ;;;;   W: [out-size, in-size]  He-initialized from the rng: generator
   ;;;;   b: [out-size]           zero-initialized
   ;;;;
   ;;;; Forward: activation(x @ W^T + b)
@@ -836,8 +830,9 @@
   (define (make-am-dense-layer in-size out-size
                                #!key
                                (activation (make-identity))
-                               (dtype 'f64))
-    (let* ((W-data (he-init-vector (* out-size in-size) in-size dtype))
+                               (dtype 'f64)
+                               (rng #f))
+    (let* ((W-data (he-init-vector (* out-size in-size) in-size dtype rng))
            (b-data (zero-vector out-size dtype))
            (W-mv   (am:make-var
                     (make-morphism W-data (list out-size in-size) dtype)
@@ -1002,7 +997,7 @@
   ;;;; make-am-conv2d-layer
   ;;;;
   ;;;; 2-D convolution layer using var-conv2d (fused im2col + GEMM + bias).
-  ;;;;   W: [out-ch, in-ch*KH*KW]  He-initialized
+  ;;;;   W: [out-ch, in-ch*KH*KW]  He-initialized from the rng: generator
   ;;;;   b: [out-ch]               zero-initialized
   ;;;;
   ;;;; Forward:
@@ -1018,13 +1013,14 @@
                                  (stride 1)
                                  (padding 0)
                                  (activation (make-identity))
-                                 (dtype 'f64))
+                                 (dtype 'f64)
+                                 (rng #f))
     (let* ((KH (if (pair? kernel-size) (car kernel-size) kernel-size))
             (KW (if (pair? kernel-size)
                     (if (null? (cdr kernel-size)) (car kernel-size) (cadr kernel-size))
                     kernel-size))
             (fan-in  (* in-channels KH KW))
-            (W-data  (he-init-vector (* out-channels fan-in) fan-in dtype))
+            (W-data  (he-init-vector (* out-channels fan-in) fan-in dtype rng))
             (b-data  (zero-vector out-channels dtype))
             (W-mv    (am:make-var
                       (make-morphism W-data (list out-channels fan-in) dtype)

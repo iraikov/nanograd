@@ -44,7 +44,6 @@
    scheme
    (chicken base)
    (chicken format)
-   (chicken random)
    (srfi 1)
    (srfi 4)
    yasos
@@ -877,8 +876,12 @@
                              (dtype 'f32)
                              (weight-values #f)
                              (bias-values #f)
+                             (rng #f)
                              (name "Conv2D"))
-    "2D convolutional layer with batch support
+    "2D convolutional layer with batch support.
+     Unless WEIGHT-VALUES is given, the weights are drawn uniformly
+     from sqrt(2/fan_in) * [-1, 1) using RNG, a generator from
+     make-rng, or the global generator when RNG is #f.
    
      Input shapes:
        3D: (C, H, W) - single image
@@ -901,7 +904,7 @@
                                     ((= i weight-size) w)
                                   (elt-set! w i
                                             (* init-scale
-                                               (- (* 2.0 (pseudo-random-real)) 1.0))))))))
+                                               (- (* 2.0 (rng-uniform rng)) 1.0))))))))
            
            ;; Initialize biases
            (bias-data (or bias-values

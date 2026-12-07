@@ -59,7 +59,7 @@
    child-vars state-update apply-child init-children
 
    ;; Random numbers and parameter initialization
-   make-rng rng-uniform rng-normal rng-truncated-normal
+   make-rng rng-uniform rng-integer rng-normal rng-truncated-normal
    rng-state rng-from-state
    make-filled-tensor make-sampled-tensor init-weight-tensor
 
@@ -446,6 +446,13 @@
     "A uniform real in [0, 1) from RNG, or from the global generator
      when RNG is #f."
     (if rng (mtzig:randu! rng) (pseudo-random-real)))
+
+  (define (rng-integer rng n)
+    "A uniform integer in [0, N) from RNG, or from the global generator
+     when RNG is #f.  N is a positive integer."
+    (if rng
+        (min (- n 1) (inexact->exact (floor (* n (mtzig:randu! rng)))))
+        (pseudo-random-integer n)))
 
   (define (rng-normal rng)
     "A standard normal real from RNG, or from the global generator
