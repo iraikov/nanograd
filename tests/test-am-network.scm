@@ -8,8 +8,7 @@
 ;;; Run with:
 ;;;   csi -q test-am-network.scm
 
-(import (chicken blob))
-(import scheme (chicken base) (chicken format) (chicken random) (chicken time) (chicken gc))
+(import scheme (chicken base) (chicken format) (chicken time) (chicken gc))
 (import test)
 (import (only srfi-1 iota map fold every filter take drop))
 (import (only srfi-4 f64vector-ref f64vector-length f64vector-set!))
@@ -19,6 +18,7 @@
 (import (prefix array-morphisms-grad am:))
 (import nanograd-autograd)
 (import nanograd-layer)
+(import (only nanograd-spec make-rng rng-uniform rng-normal))
 (import nanograd-optimizer)
 (import nanograd-array-morphisms)
 
@@ -49,9 +49,21 @@
          (loss (am-mse-loss out tgt-lt)))
     (get-loss-value loss)))
 
-(define (set-random-seed! seed)
-  "Set random seed for reproducibility"
-  (set-pseudo-random-seed! (string->blob (number->string seed))))
+(define (uniform-init! data n fan-in rng)
+  "Fill the first N entries of the f64vector DATA with
+   sqrt(2/FAN-IN) * (u - 1/2), u drawn uniformly from RNG.  This is the
+   'uniform initialization of nanograd's make-dense-layer."
+  (let ((scale (sqrt (/ 2.0 fan-in))))
+    (do ((i 0 (+ i 1))) ((= i n))
+      (f64vector-set! data i (* scale (- (rng-uniform rng) 0.5))))))
+
+(define (he-normal-init! data n fan-in rng)
+  "Fill the first N entries of the f64vector DATA with normal samples
+   of standard deviation sqrt(2/FAN-IN) drawn from RNG.  This is the
+   He initialization that make-am-dense-layer applies."
+  (let ((std (sqrt (/ 2.0 fan-in))))
+    (do ((i 0 (+ i 1))) ((= i n))
+      (f64vector-set! data i (* std (rng-normal rng))))))
 
 
 ;;;; ============================================================
@@ -224,11 +236,16 @@
 (test-group "multi-layer model convergence"
 
   ;; 2-layer model on y = x^2 (sampled at a few points)
-  (set-random-seed! 99)
   (let* ((model (make-am-sequential
                  (list (make-am-dense-layer 1 8  activation: (make-relu)     dtype: 'f64)
                        (make-am-dense-layer 8 1  activation: (make-identity) dtype: 'f64))))
-         (opt   (make-adam (am-parameters model) learning-rate: 1e-2)))
+         (params (am-parameters model))
+         (rng   (make-rng 99))
+         (opt   (make-adam params learning-rate: 1e-2)))
+    ;; Redraw the He-init weights from a seeded generator so the run is
+    ;; reproducible.  params order: W1[8x1] b1[8] W2[1x8] b2[1].
+    (he-normal-init! (tensor-data (list-ref params 0)) 8 1 rng)
+    (he-normal-init! (tensor-data (list-ref params 2)) 8 8 rng)
     (let-values (((ctx-fwd ctx-bwd) (make-am-training-context)))
 
       (define x-lt   (make-lt '(-2.0 -1.0 0.0 1.0 2.0) '(5 1)))
@@ -372,16 +389,6 @@
 
 (test-group "Binary Classification"
 
-  ;; Replicates nanograd's make-dense-layer init:
-  ;;   w_i = sqrt(2/fan_in) * (pseudo-random-real - 0.5)
-  ;; Allocation-free inner loop so GC cannot disturb the PRNG mid-init.
-  (define (uniform-init! data n fan-in)
-    (let ((scale (sqrt (/ 2.0 fan-in))))
-      (let loop ((i 0))
-        (when (< i n)
-          (f64vector-set! data i (* scale (- (pseudo-random-real) 0.5)))
-          (loop (+ i 1))))))
-
   (define binary-data
     (append
      ;; Class 0: points near (0, 0)
@@ -403,12 +410,11 @@
                   (list (make-am-dense-layer 2 8 activation: (make-relu)    dtype: 'f64)
                         (make-am-dense-layer 8 2 activation: (make-sigmoid) dtype: 'f64))))
          (params (am-parameters model)))
-    ;; Overwrite He-init with deterministic uniform init (seed after model
-    ;; creation so GC during He-init does not consume the seed's PRNG state).
+    ;; Overwrite He-init with uniform init from a seeded generator.
     ;; params order: W1[8x2] b1[8] W2[2x8] b2[2]; biases stay zero.
-    (set-pseudo-random-seed! (string->blob "123"))
-    (uniform-init! (tensor-data (list-ref params 0)) 16 2)
-    (uniform-init! (tensor-data (list-ref params 2)) 16 8)
+    (let ((rng (make-rng 123)))
+      (uniform-init! (tensor-data (list-ref params 0)) 16 2 rng)
+      (uniform-init! (tensor-data (list-ref params 2)) 16 8 rng))
 
     ;; Build full-dataset batch tensors once and reuse every epoch.
     ;; Shape [10,2] for both inputs and targets.
@@ -457,15 +463,6 @@
 
 (test-group "Multi-class Classification"
 
-  ;; Weight init helper: uniform * sqrt(2/fan_in), allocation-free inner loop
-  ;; so minor GC cannot disturb the PRNG sequence mid-initialization.
-  (define (uniform-init-mc! data n fan-in)
-    (let ((scale (sqrt (/ 2.0 fan-in))))
-      (let loop ((i 0))
-        (when (< i n)
-          (f64vector-set! data i (* scale (- (pseudo-random-real) 0.5)))
-          (loop (+ i 1))))))
-
   (define multiclass-data
     (append
      ;; Class 0: bottom-left
@@ -492,16 +489,13 @@
                         (make-am-dense-layer 16  8 activation: (make-relu)     dtype: 'f64)
                         (make-am-dense-layer  8  3 activation: (make-identity) dtype: 'f64))))
          (params (am-parameters model)))
-    ;; Overwrite He-init with deterministic uniform init after seeding.
-    ;; Seed is set after model creation so that module-loading and He-init
-    ;; allocations (which trigger minor GC and consume PRNG state) don't
-    ;; affect the weights we actually train with.
+    ;; Overwrite He-init with uniform init from a seeded generator.
     ;; params layout: W1[16x2] b1[16] W2[8x16] b2[8] W3[3x8] b3[3]
     ;; biases stay zero; only weight matrices are re-initialized.
-    (set-pseudo-random-seed! (string->blob "456"))
-    (uniform-init-mc! (tensor-data (list-ref params 0)) 32 2)
-    (uniform-init-mc! (tensor-data (list-ref params 2)) 128 16)
-    (uniform-init-mc! (tensor-data (list-ref params 4)) 24 8)
+    (let ((rng (make-rng 456)))
+      (uniform-init! (tensor-data (list-ref params 0)) 32 2 rng)
+      (uniform-init! (tensor-data (list-ref params 2)) 128 16 rng)
+      (uniform-init! (tensor-data (list-ref params 4)) 24 8 rng))
 
     ;; Build full-dataset batch tensors once and reuse every epoch.
     ;; x-batch shape [12,2]; tgt-batch shape [12,3].

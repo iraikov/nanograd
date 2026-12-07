@@ -21,9 +21,6 @@
 ;;; Test Utilities
 ;;; ==================================================================
 
-(define (set-random-seed! seed)
-  (set-pseudo-random-seed! (string->blob (number->string seed))))
-
 (define (assert-shape expected-shape tensor name)
   (test-assert name (equal? expected-shape (tensor-shape tensor))))
 
