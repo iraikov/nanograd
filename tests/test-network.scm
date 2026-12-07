@@ -1,14 +1,13 @@
 ;; Unit tests for complete neural network training
 
-(import (chicken blob))
 (import scheme
         (chicken base)
         (chicken format)
-        (chicken random)
         (srfi 1)
         (srfi 4)
         test
         nanograd-autograd
+        nanograd-spec
         nanograd-layer
         nanograd-optimizer
         nanograd-diagnostics)
@@ -31,10 +30,6 @@
               (loop (+ i 1) i val)
               (loop (+ i 1) max-i max-val))))))
 
-(define (set-random-seed! seed)
-  "Set random seed for reproducibility"
-  (set-pseudo-random-seed! (string->blob (number->string seed))))
-
 (define (in-range? val min-val max-val)
   "Check if value is in range [min-val, max-val]"
   (and (>= val min-val) (<= val max-val)))
@@ -50,7 +45,7 @@
 
 (test-group "Linear Regression with SGD"
   
-  (set-random-seed! 42)
+  (define rng (make-rng 42))
   
   ;; Generate deterministic data: y = 3x + 2
   (define training-data
@@ -67,7 +62,7 @@
   (define model
     (make-sequential
      (list
-      (make-dense-layer 1 1 activation: (make-identity)))
+      (make-dense-layer 1 1 rng: rng activation: (make-identity)))
      name: "LinearRegression"))
   
   ;; Initialize parameters
@@ -126,10 +121,10 @@
           (cons 3.0 7.0)))
   
   (define (test-optimizer name make-opt max-loss)
-    (set-random-seed! 42)
+    (define rng (make-rng 42))
     
     (let ((model (make-sequential
-                  (list (make-dense-layer 1 1 activation: (make-identity))))))
+                  (list (make-dense-layer 1 1 rng: rng activation: (make-identity))))))
       
       ;; Initialize
       (f32vector-set! (tensor-data (car (parameters model))) 0 0.0)
@@ -185,7 +180,7 @@
 
 (test-group "Binary Classification"
   
-  (set-random-seed! 123)
+  (define rng (make-rng 123))
   
   ;; Create well-separated dataset
   (define training-data
@@ -209,8 +204,8 @@
   (define model
     (make-sequential
      (list
-      (make-dense-layer 2 8 activation: (make-relu))
-      (make-dense-layer 8 2 activation: (make-sigmoid)))
+      (make-dense-layer 2 8 rng: rng activation: (make-relu))
+      (make-dense-layer 8 2 rng: rng activation: (make-sigmoid)))
      name: "BinaryClassifier"))
   
   (define optimizer (make-adam (parameters model) learning-rate: 0.01))
@@ -260,7 +255,7 @@
 
 (test-group "Multi-class Classification"
   
-  (set-random-seed! 456)
+  (define rng (make-rng 456))
   
   ;; Create 3-class dataset
   (define training-data
@@ -288,9 +283,9 @@
   (define model
     (make-sequential
      (list
-      (make-dense-layer 2 16 activation: (make-relu))
-      (make-dense-layer 16 8 activation: (make-relu))
-      (make-dense-layer 8 3 activation: (make-identity)))
+      (make-dense-layer 2 16 rng: rng activation: (make-relu))
+      (make-dense-layer 16 8 rng: rng activation: (make-relu))
+      (make-dense-layer 8 3 rng: rng activation: (make-identity)))
      name: "MultiClassifier"))
   
   (define optimizer (make-adam (parameters model) learning-rate: 0.01))
@@ -337,7 +332,7 @@
 
 (test-group "Learning Rate Decay"
   
-  (set-random-seed! 789)
+  (define rng (make-rng 789))
   
   (define data
     (list (cons 0.0 1.0)
@@ -346,7 +341,7 @@
   
   (define model
     (make-sequential
-     (list (make-dense-layer 1 1 activation: (make-identity)))))
+     (list (make-dense-layer 1 1 rng: rng activation: (make-identity)))))
   
   (define optimizer (make-sgd (parameters model) learning-rate: 1.0))
   
@@ -390,7 +385,7 @@
 
 (test-group "Batch Training"
   
-  (set-random-seed! 101)
+  (define rng (make-rng 101))
   
   (define data
     (list (cons (f32vector 0.0 0.0) 0.0)
@@ -401,8 +396,8 @@
   (define model-batch
     (make-sequential
      (list
-      (make-dense-layer 2 4 activation: (make-relu))
-      (make-dense-layer 4 1 activation: (make-sigmoid)))))
+      (make-dense-layer 2 4 rng: rng activation: (make-relu))
+      (make-dense-layer 4 1 rng: rng activation: (make-sigmoid)))))
   
   (define opt-batch (make-adam (parameters model-batch) learning-rate: 0.1))
   
@@ -446,7 +441,7 @@
 
 (test-group "Overfitting Detection"
   
-  (set-random-seed! 202)
+  (define rng (make-rng 202))
   
   (define train-data
     (list (cons (f32vector 0.0) 0.0)
@@ -460,9 +455,9 @@
   (define model
     (make-sequential
      (list
-      (make-dense-layer 1 20 activation: (make-relu))
-      (make-dense-layer 20 20 activation: (make-relu))
-      (make-dense-layer 20 1 activation: (make-identity)))))
+      (make-dense-layer 1 20 rng: rng activation: (make-relu))
+      (make-dense-layer 20 20 rng: rng activation: (make-relu))
+      (make-dense-layer 20 1 rng: rng activation: (make-identity)))))
   
   (define optimizer (make-adam (parameters model) learning-rate: 0.01))
   
@@ -518,10 +513,10 @@
           (cons 2.0 4.0)))
   
   (define (test-optimizer name make-opt)
-    (set-random-seed! 42)
+    (define rng (make-rng 42))
     
     (let ((model (make-sequential
-                  (list (make-dense-layer 1 1 activation: (make-identity)))))
+                  (list (make-dense-layer 1 1 rng: rng activation: (make-identity)))))
           (epochs-to-converge 0)
           (target-loss 0.01))
       
@@ -581,7 +576,7 @@
 
 (test-group "Gradient Clipping in Training"
   
-  (set-random-seed! 303)
+  (define rng (make-rng 303))
   
   (define data
     (list (cons (f32vector 10.0) 20.0)
@@ -590,7 +585,7 @@
   
   (define model
     (make-sequential
-     (list (make-dense-layer 1 1 activation: (make-identity)))))
+     (list (make-dense-layer 1 1 rng: rng activation: (make-identity)))))
   
   (define optimizer (make-sgd (parameters model) learning-rate: 0.5))
   
@@ -625,12 +620,12 @@
 
 (test-group "Parameter Extraction"
   
-  (set-random-seed! 404)
+  (define rng (make-rng 404))
   
   (define model
     (make-sequential
-     (list (make-dense-layer 2 3 activation: (make-relu))
-           (make-dense-layer 3 1 activation: (make-identity)))))
+     (list (make-dense-layer 2 3 rng: rng activation: (make-relu))
+           (make-dense-layer 3 1 rng: rng activation: (make-identity)))))
   
   ;; Train briefly
   (let ((opt (make-adam (parameters model) learning-rate: 0.01))
