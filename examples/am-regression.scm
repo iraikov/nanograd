@@ -10,8 +10,7 @@
 ;;;   - f64 throughout (AM backend is f64-native)
 ;;;   - Context stats at the end showing buffer reuse
 
-(import (chicken blob))
-(import scheme (chicken base) (chicken format) (chicken random) (chicken time))
+(import scheme (chicken base) (chicken format) (chicken time))
 (import (only srfi-1 map fold filter take drop last iota))
 (import srfi-4)
 (import array-morphisms-core array-morphisms-context)
@@ -19,6 +18,7 @@
 (import array-morphisms-blas-egg-backend)
 (import (prefix array-morphisms-grad am:))
 (import nanograd-autograd nanograd-layer nanograd-optimizer)
+(import (only nanograd-spec make-rng rng-uniform rng-integer))
 (import nanograd-array-morphisms)
 
 (register-blas-backend! (make-blas-egg-backend))
@@ -42,7 +42,7 @@
 (define (generate-sample)
   (let ((feats (map (lambda (r)
                       (+ (car r)
-                         (* (pseudo-random-real) (- (cadr r) (car r)))))
+                         (* (rng-uniform rng) (- (cadr r) (car r)))))
                     feature-ranges)))
     (cons feats (apply target-fn feats))))
 
@@ -54,7 +54,7 @@
   (let* ((v (list->vector lst)) (n (vector-length v)))
     (do ((i (- n 1) (- i 1)))
         ((< i 1) (vector->list v))
-      (let* ((j (pseudo-random-integer (+ i 1))) (tmp (vector-ref v i)))
+      (let* ((j (rng-integer rng (+ i 1))) (tmp (vector-ref v i)))
         (vector-set! v i (vector-ref v j))
         (vector-set! v j tmp)))))
 
@@ -197,7 +197,9 @@
 (printf "  (array-morphisms lazy-tensor backend)\n")
 (printf "\n")
 
-(set-pseudo-random-seed! (string->blob "42"))
+;; Random generator (random-mtzig) for the data, shuffling and weight
+;; initialization; a fixed seed makes every run draw the same numbers.
+(define rng (make-rng 42))
 
 ;; Dataset
 (define train-data (shuffle (generate-dataset 500)))
@@ -214,18 +216,20 @@
 #;(define model
   (make-am-sequential
    (list (make-am-dense-layer num-features 16
+                              rng: rng
                               activation: (make-relu)
                               dtype: 'f64)
          (make-am-dense-layer 16 1
+                              rng: rng
                               activation: (make-identity)
                               dtype: 'f64))))
 
 (define model
   (make-am-sequential
-   (list (make-am-dense-layer  4 64 activation: (make-relu)     dtype: 'f64)
-         (make-am-dense-layer 64 32 activation: (make-relu)     dtype: 'f64)
-         (make-am-dense-layer 32 16 activation: (make-relu)     dtype: 'f64)
-         (make-am-dense-layer 16  1 activation: (make-identity) dtype: 'f64))))
+   (list (make-am-dense-layer  4 64 rng: rng activation: (make-relu)     dtype: 'f64)
+         (make-am-dense-layer 64 32 rng: rng activation: (make-relu)     dtype: 'f64)
+         (make-am-dense-layer 32 16 rng: rng activation: (make-relu)     dtype: 'f64)
+         (make-am-dense-layer 16  1 rng: rng activation: (make-identity) dtype: 'f64))))
 
 (let ((n-params (fold (lambda (p acc)
                         (+ acc (f64vector-length (tensor-data p))))

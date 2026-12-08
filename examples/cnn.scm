@@ -1,11 +1,9 @@
 ;; Convolutional neural network example
 ;; Demonstrates building, training, and evaluating a CNN for image classification
 
-(import (chicken blob))
 (import scheme
         (chicken base)
         (chicken format)
-        (chicken random)
         (chicken time)
         (chicken file)
         (chicken io)
@@ -15,6 +13,7 @@
         blas
         nanograd-autograd
         nanograd-layer
+        (only nanograd-spec make-rng rng-uniform rng-integer)
         nanograd-optimizer
         nanograd-diagnostics)
 
@@ -28,10 +27,9 @@
                 (apply f (append (map (lambda (v) (f32vector-ref v i)) vs)
                                  (list ax))))))))
 
-(define (set-random-seed! seed)
-  "Set random seed for reproducibility"
-  (set-pseudo-random-seed! (string->blob (number->string seed)))
-  )
+;; Random generator (random-mtzig) for the data, shuffling and weight
+;; initialization; a fixed seed makes every run draw the same numbers.
+(define rng (make-rng 42))
 
 ;;; ==================================================================
 ;;; Data Generation: Synthetic Image Dataset
@@ -57,16 +55,16 @@
         ((= i n))
       (f32vector-set! img i
                       (+ (f32vector-ref img i)
-                         (* noise-level (- (pseudo-random-real) 0.5)))))))
+                         (* noise-level (- (rng-uniform rng) 0.5)))))))
 
 (define (generate-vertical-lines)
   "Generate image with vertical lines (Class 0)"
   (let ((img (make-blank-image)))
     ;; Add 3-5 vertical lines
-    (let ((num-lines (+ 3 (pseudo-random-integer 3))))
+    (let ((num-lines (+ 3 (rng-integer rng 3))))
       (do ((line 0 (+ line 1)))
           ((= line num-lines))
-        (let ((x (pseudo-random-integer image-size)))
+        (let ((x (rng-integer rng image-size)))
           ;; Draw vertical line with some width
           (do ((y 0 (+ y 1)))
               ((= y image-size))
@@ -82,10 +80,10 @@
 (define (generate-horizontal-lines)
   "Generate image with horizontal lines (Class 1)"
   (let ((img (make-blank-image)))
-    (let ((num-lines (+ 3 (pseudo-random-integer 3))))
+    (let ((num-lines (+ 3 (rng-integer rng 3))))
       (do ((line 0 (+ line 1)))
           ((= line num-lines))
-        (let ((y (pseudo-random-integer image-size)))
+        (let ((y (rng-integer rng image-size)))
           (do ((x 0 (+ x 1)))
               ((= x image-size))
             (do ((dy -1 (+ dy 1)))
@@ -100,10 +98,10 @@
 (define (generate-diagonal-lr)
   "Generate image with diagonal lines top-left to bottom-right (Class 2)"
   (let ((img (make-blank-image)))
-    (let ((num-lines (+ 2 (pseudo-random-integer 2))))
+    (let ((num-lines (+ 2 (rng-integer rng 2))))
       (do ((line 0 (+ line 1)))
           ((= line num-lines))
-        (let ((offset (- (pseudo-random-integer (* 2 image-size)) image-size)))
+        (let ((offset (- (rng-integer rng (* 2 image-size)) image-size)))
           (do ((i 0 (+ i 1)))
               ((= i image-size))
             (let ((x i)
@@ -123,10 +121,10 @@
 (define (generate-diagonal-rl)
   "Generate image with diagonal lines top-right to bottom-left (Class 3)"
   (let ((img (make-blank-image)))
-    (let ((num-lines (+ 2 (pseudo-random-integer 2))))
+    (let ((num-lines (+ 2 (rng-integer rng 2))))
       (do ((line 0 (+ line 1)))
           ((= line num-lines))
-        (let ((offset (pseudo-random-integer (* 2 image-size))))
+        (let ((offset (rng-integer rng (* 2 image-size))))
           (do ((i 0 (+ i 1)))
               ((= i image-size))
             (let ((x (- image-size 1 i))
@@ -169,7 +167,7 @@
          (n (vector-length vec)))
     (do ((i (- n 1) (- i 1)))
         ((< i 1) (vector->list vec))
-      (let* ((j (pseudo-random-integer (+ i 1)))
+      (let* ((j (rng-integer rng (+ i 1)))
              (tmp (vector-ref vec i)))
         (vector-set! vec i (vector-ref vec j))
         (vector-set! vec j tmp)))
@@ -252,18 +250,21 @@
          (conv-layers-list
           (list
            (make-conv2d-layer 1 16 3 
+                              rng: rng
                               stride: 1 
                               padding: 1
                               activation: (make-relu)
                               name: "Conv1")
            
            (make-conv2d-layer 16 32 3
+                              rng: rng
                               stride: 2
                               padding: 1
                               activation: (make-relu)
                               name: "Conv2")
            
            (make-conv2d-layer 32 64 3
+                              rng: rng
                               stride: 2
                               padding: 1
                               activation: (make-relu)
@@ -271,10 +272,12 @@
          (dense-layers-list
           (list
            (make-dense-layer (* 64 7 7) 128
+                             rng: rng
                              activation: (make-relu)
                              name: "FC1")
            
            (make-dense-layer 128 num-classes
+                             rng: rng
                              activation: (make-identity)
                              name: "Output")))
          
@@ -747,7 +750,7 @@
 ;; Use this to debug a single batch
 (define (debug-single-batch)
   "Debug gradient flow on a single small batch"
-  (set-random-seed! 42)
+  (set! rng (make-rng 42))
   
   (printf "Generating small test batch...\n")
   (let* ((test-batch (generate-dataset 2))  ; Just 2 samples per class = 8 total
@@ -773,8 +776,8 @@
   (printf "Convolutional Neural Network Example\n")
   (printf "========================================\n\n")
   
-  ;; Set random seed for reproducibility
-  (set-random-seed! 42)
+  ;; Restart the random generator
+  (set! rng (make-rng 42))
   
   ;; Generate dataset
   (printf "Generating dataset...\n")
@@ -1103,7 +1106,7 @@
       (f32vector-set! aug-img i (f32vector-ref img-data i)))
     
     ;; Random horizontal flip (50% chance)
-    (when (< (pseudo-random-real) 0.5)
+    (when (< (rng-uniform rng) 0.5)
       (do ((y 0 (+ y 1)))
           ((= y image-size))
         (do ((x 0 (+ x 1)))
@@ -1115,7 +1118,7 @@
             (f32vector-set! aug-img idx2 tmp)))))
     
     ;; Random brightness adjustment
-    (let ((brightness-delta (* 0.2 (- (pseudo-random-real) 0.5))))
+    (let ((brightness-delta (* 0.2 (- (rng-uniform rng) 0.5))))
       (do ((i 0 (+ i 1)))
           ((= i (f32vector-length aug-img)))
         (f32vector-set! aug-img i

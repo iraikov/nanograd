@@ -234,7 +234,7 @@
   (printf "========================================\n\n")
   
   ;; Set random seed for reproducibility
-  (set-random-seed! 42)
+  (set! rng (make-rng 42))
   
   ;; Generate dataset
   (printf "Generating dataset...\n")
@@ -326,7 +326,7 @@
   (printf "========================================\n\n")
   
   ;; Generate test data
-  (set-random-seed! 123)  ; Different seed for test data
+  (set! rng (make-rng 123))  ; Different seed for test data
   (printf "Generating test dataset...\n")
   (define test-data (generate-dataset 50))
   (printf "Test samples: ~A\n\n" (length test-data))
@@ -389,7 +389,7 @@
             (printf "\n")
             
             ;; Generate new dataset (could be different distribution)
-            (set-random-seed! 999)
+            (set! rng (make-rng 999))
             (printf "Generating new dataset for fine-tuning...\n")
             (define new-train-data (generate-dataset 100))  ; Smaller dataset
             (define new-test-data (generate-dataset 25))

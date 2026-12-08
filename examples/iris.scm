@@ -1,11 +1,9 @@
 ;; Iris dataset classification example
 ;; Demonstrates building, training, and evaluating a neural network for tabular data
 
-(import (chicken blob))
 (import scheme
         (chicken base)
         (chicken format)
-        (chicken random)
         (chicken time)
         (chicken file)
         (chicken io)
@@ -15,6 +13,7 @@
         blas
         nanograd-autograd
         nanograd-layer
+        (only nanograd-spec make-rng rng-uniform rng-integer)
         nanograd-optimizer
         nanograd-diagnostics)
 
@@ -28,9 +27,9 @@
                 (apply f (append (map (lambda (v) (f32vector-ref v i)) vs)
                                  (list ax))))))))
 
-(define (set-random-seed! seed)
-  "Set random seed for reproducibility"
-  (set-pseudo-random-seed! (string->blob (number->string seed))))
+;; Random generator (random-mtzig) for the data, shuffling and weight
+;; initialization; a fixed seed makes every run draw the same numbers.
+(define rng (make-rng 42))
 
 ;;; ==================================================================
 ;;; Iris Dataset
@@ -170,7 +169,7 @@
          (n (vector-length vec)))
     (do ((i (- n 1) (- i 1)))
         ((< i 1) (vector->list vec))
-      (let* ((j (pseudo-random-integer (+ i 1)))
+      (let* ((j (rng-integer rng (+ i 1)))
              (tmp (vector-ref vec i)))
         (vector-set! vec i (vector-ref vec j))
         (vector-set! vec j tmp)))))
@@ -239,14 +238,17 @@
   (let* ((layers-list
           (list
            (make-dense-layer num-features 16
+                            rng: rng
                             activation: (make-relu)
                             name: "Hidden1")
            
            (make-dense-layer 16 8
+                            rng: rng
                             activation: (make-relu)
                             name: "Hidden2")
            
            (make-dense-layer 8 num-classes
+                            rng: rng
                             activation: (make-identity)
                             name: "Output")))
          
@@ -494,9 +496,6 @@
   (printf "========================================\n")
   (printf "Iris Dataset Classification Example\n")
   (printf "========================================\n\n")
-  
-  ;; Set random seed
-  (set-random-seed! 42)
   
   ;; Load and preprocess data
   (printf "Loading Iris dataset...\n")

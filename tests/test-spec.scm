@@ -21,9 +21,6 @@
 ;;; Test Utilities
 ;;; ==================================================================
 
-(define (set-random-seed! seed)
-  (set-pseudo-random-seed! (string->blob (number->string seed))))
-
 (define (assert-shape expected-shape tensor name)
   (test-assert name (equal? expected-shape (tensor-shape tensor))))
 
@@ -410,7 +407,14 @@
   (test-assert "rng-state of the global generator is an error"
                (raises? (lambda () (rng-state #f))))
   (test-assert "rng-from-state of other data is an error"
-               (raises? (lambda () (rng-from-state '(1 2 3))))))
+               (raises? (lambda () (rng-from-state '(1 2 3)))))
+  (let ((ints (lambda (seed) (let ((rng (make-rng seed)))
+                               (map (lambda (i) (rng-integer rng 5)) (iota 200))))))
+    (test-assert "rng-integer draws exact integers in [0, n)"
+                 (every (lambda (k) (and (integer? k) (exact? k) (<= 0 k 4))) (ints 7)))
+    (test-assert "rng-integer draws every value in [0, n)"
+                 (every (lambda (k) (memv k (ints 7))) '(0 1 2 3 4)))
+    (test "rng-integer is reproducible from the seed" (ints 7) (ints 7))))
 
 (test-group "Copying Variables In Place"
   (let* ((spec (make-test-mlp))

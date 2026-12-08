@@ -2,11 +2,9 @@
 ;; Neural network regression example
 ;; Demonstrates building, training, and evaluating a feedforward network for regression
 
-(import (chicken blob))
 (import scheme
         (chicken base)
         (chicken format)
-        (chicken random)
         (chicken time)
         (chicken file)
         (chicken io)
@@ -16,6 +14,7 @@
         blas
         nanograd-autograd
         nanograd-layer
+        (only nanograd-spec make-rng rng-uniform rng-integer)
         nanograd-optimizer)
 
 (define (f32vector-fold f x0 v . rest)
@@ -28,9 +27,9 @@
                 (apply f (append (map (lambda (v) (f32vector-ref v i)) vs)
                                  (list ax))))))))
 
-(define (set-random-seed! seed)
-  "Set random seed for reproducibility"
-  (set-pseudo-random-seed! (string->blob (number->string seed))))
+;; Random generator (random-mtzig) for the data, shuffling and weight
+;; initialization; a fixed seed makes every run draw the same numbers.
+(define rng (make-rng 42))
 
 ;;; ==================================================================
 ;;; Data Generation: Multi-variate Non-linear Function
@@ -59,7 +58,7 @@
   (let ((features (map (lambda (range)
                          (let ((min-val (car range))
                                (max-val (cadr range)))
-                           (+ min-val (* (pseudo-random-real) 
+                           (+ min-val (* (rng-uniform rng) 
                                         (- max-val min-val)))))
                        feature-ranges)))
     
@@ -85,7 +84,7 @@
          (n (vector-length vec)))
     (do ((i (- n 1) (- i 1)))
         ((< i 1) (vector->list vec))
-      (let* ((j (pseudo-random-integer (+ i 1)))
+      (let* ((j (rng-integer rng (+ i 1)))
              (tmp (vector-ref vec i)))
         (vector-set! vec i (vector-ref vec j))
         (vector-set! vec j tmp)))))
@@ -229,6 +228,7 @@
     ;; Input -> First hidden layer
     (set! layers 
           (cons (make-dense-layer num-features (car hidden-sizes)
+                                 rng: rng
                                  activation: (make-relu)
                                  name: "Hidden1")
                 layers))
@@ -241,6 +241,7 @@
               (out-size (cadr sizes)))
           (set! layers
                 (cons (make-dense-layer in-size out-size
+                                       rng: rng
                                        activation: (make-relu)
                                        name: (sprintf "Hidden~A" layer-num))
                       layers))
@@ -249,6 +250,7 @@
     ;; Last hidden -> Output (linear activation for regression)
     (set! layers
           (cons (make-dense-layer (last hidden-sizes) 1
+                                 rng: rng
                                  activation: (make-identity)
                                  name: "Output")
                 layers))
@@ -532,9 +534,6 @@
   (printf "========================================\n")
   (printf "Neural Network Regression Example\n")
   (printf "========================================\n\n")
-  
-  ;; Set random seed for reproducibility
-  (set-random-seed! 42)
   
   ;; Generate dataset
   (printf "Generating dataset...\n")
