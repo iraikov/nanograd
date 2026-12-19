@@ -66,6 +66,10 @@
    make-am-function
    am-function?
    am-function-call
+   am-function-place
+   am-function-placed?
+   am-function-placed-arrays
+   am-function-call/async
    am-function-specializations
    am-function-stats
    am-function-forget!
@@ -92,6 +96,8 @@
   (import (prefix array-morphisms-grad am:))
   (import array-morphisms-ssa)
   (import array-morphisms-function)
+  (import (only (chicken format) sprintf))
+  (import (only array-morphisms-device-array device? device-array? device-put device-get))
   (import (only (chicken memory) move-memory!))
   (import nanograd-autograd)
   (import (only nanograd-spec tree-map tree-paths tree-replace-leaves path->string
@@ -1534,7 +1540,7 @@
                               (let* ((x (get-or-make-lazy (cdr (assq 'input args))))
                                      (loss-lt (loss-fn (forward model x))))
                                 `((loss . ,(lazy-tensor-morph-variable loss-lt)))))
-                            wrt: p-names loss: 'loss context: ctx trace-with-arguments?: #t
+                            wrt: p-names scalar-output: 'loss context: ctx trace-with-arguments?: #t
                             name: 'am-training-step/ssa)))
                     (hash-table-set! *ssa-state-table* ctx-id f)
                     f))))
@@ -1664,9 +1670,10 @@
           ((am:morph-variable? v) v)
           (else (error 'make-am-function "an output must be a lazy tensor or a morph-variable" v))))
 
-  (define (make-am-function build #!key (wrt '()) (loss #f) (cotangents '())
+  (define (make-am-function build #!key (wrt '()) (scalar-output #f) (cotangents '())
                             (max-specializations #f) (context #f)
-                            (trace-with-arguments? #f) (name 'am-function))
+                            (trace-with-arguments? #f) (name 'am-function) (donate '())
+                            (loss #f))
     "A compiled function over nanograd values (see make-ssa-function of
      array-morphisms-function).
 
@@ -1678,15 +1685,26 @@
      WRT lists the arguments to differentiate (or is a predicate on
      argument names).  A tensor argument in WRT is differentiated; for a
      tree argument in WRT, its leaves whose tensors require grad are.
-     LOSS, COTANGENTS, MAX-SPECIALIZATIONS, CONTEXT and
+     SCALAR-OUTPUT, COTANGENTS, MAX-SPECIALIZATIONS, CONTEXT and
      TRACE-WITH-ARGUMENTS? are as for make-ssa-function.  With
      TRACE-WITH-ARGUMENTS?, a lazy tensor bound as an argument is the same
      program constant as the lazy tensor itself, so BUILD may use the
      layers of a lazy model, which hold their parameters, with those
-     parameters bound as arguments."
+     parameters bound as arguments.
+
+     DONATE lists pairs (output . argument), as for make-ssa-function:
+     the output may be written into the memory of the device array bound
+     to the argument, which the call consumes.  The argument is the name
+     of a tensor binding.  Donation takes effect in calls on placed
+     bindings (am-function-place and am-function-call/async); a call of
+     am-function-call binds host arrays, which are not consumed, and
+     returns a donated output as a new strict tensor."
     (let* ((wrt-root? (cond ((procedure? wrt) wrt)
                             ((list? wrt) (lambda (r) (and (memq r wrt) #t)))
                             (else (error 'make-am-function "wrt must be a list or a predicate" wrt))))
+           (_ (when loss
+                (error 'make-am-function
+                       (sprintf "there is no keyword loss:; name the scalar output whose gradients are wanted with scalar-output: '~a" loss))))
            (self (%make-am-function build (list max-specializations trace-with-arguments? name)
                                     #f wrt-root? '() '()))
            (core (make-ssa-function
@@ -1705,9 +1723,10 @@
                       (map (lambda (o) (cons (car o) (as-morph-variable (cdr o))))
                            (build args))))
                   wrt: (lambda (n) (and (memq n (am-function-grad-names self)) #t))
-                  loss: loss cotangents: cotangents
+                  scalar-output: scalar-output cotangents: cotangents
                   max-specializations: max-specializations context: context
-                  trace-with-arguments?: trace-with-arguments? name: name)))
+                  trace-with-arguments?: trace-with-arguments? name: name
+                  donate: donate)))
       (am-function-core-set! self core)
       self))
 
@@ -1751,40 +1770,53 @@
           (list (cons root v))
           (map (lambda (p) (cons (leaf-name root (car p)) (cdr p))) (tree-paths v)))))
 
+  (define (binding-layout b)
+    ;; The layout entry (root kind template leaf-names) of binding B: a
+    ;; tensor or device array is one leaf named by its root, a variable
+    ;; tree one leaf per tensor, named root/path.
+    (let ((root (car b)) (v (cdr b)))
+      (if (or (tensor? v) (device-array? v))
+          (list root 'tensor #f (list root))
+          (list root 'tree v (map car (binding-leaves b))))))
+
+  (define (binding-grad-names wrt-root? b)
+    ;; The flat names of binding B to differentiate: all of a tensor or
+    ;; device array whose root is in wrt, and the leaves of a tree in wrt
+    ;; whose tensors require grad.
+    (cond ((not (wrt-root? (car b))) '())
+          ((or (tensor? (cdr b)) (device-array? (cdr b))) (list (car b)))
+          (else (filter-map (lambda (l) (and (tensor-requires-grad? (cdr l)) (car l)))
+                            (binding-leaves b)))))
+
+  (define (call-with-layout f layout grad-names thunk)
+    ;; Calls THUNK with the layout and the differentiated names of F set
+    ;; for the build procedure, and clears them afterwards.
+    (dynamic-wind
+     (lambda ()
+       (am-function-layout-set! f layout)
+       (am-function-grad-names-set! f grad-names))
+     thunk
+     (lambda ()
+       (am-function-layout-set! f '())
+       (am-function-grad-names-set! f '()))))
+
   (define (run-am-function f bindings cotangents into)
     ;; Evaluates F; returns the outputs and the gradients as
     ;; association lists from flat names to arrays.
     (let* ((wrt-root? (am-function-wrt-root? f))
-           (layout
-            (map (lambda (b)
-                   (let ((root (car b)) (v (cdr b)))
-                     (if (tensor? v)
-                         (list root 'tensor #f (list root))
-                         (list root 'tree v (map car (binding-leaves b))))))
-                 bindings))
-           (grad-names
-            (append-map (lambda (b)
-                          (cond ((not (wrt-root? (car b))) '())
-                                ((tensor? (cdr b)) (list (car b)))
-                                (else (filter-map (lambda (l) (and (tensor-requires-grad? (cdr l)) (car l)))
-                                                  (binding-leaves b)))))
-                        bindings))
+           (layout (map binding-layout bindings))
+           (grad-names (append-map (lambda (b) (binding-grad-names wrt-root? b)) bindings))
            (flat (append-map (lambda (b)
                                (map (lambda (l) (cons (car l) (tensor->morphism (cdr l))))
                                     (binding-leaves b)))
                              bindings)))
-      (am-function-layout-set! f layout)
-      (am-function-grad-names-set! f grad-names)
-      (dynamic-wind
-       (lambda () #f)
+      (call-with-layout
+       f layout grad-names
        (lambda ()
          (ssa-function-call (am-function-core f) flat
                             cotangents: (map (lambda (c) (cons (car c) (tensor->morphism (cdr c))))
                                              cotangents)
-                            into: (map (lambda (i) (cons (car i) (tensor-data (cdr i)))) into)))
-       (lambda ()
-         (am-function-layout-set! f '())
-         (am-function-grad-names-set! f '())))))
+                            into: (map (lambda (i) (cons (car i) (tensor-data (cdr i)))) into))))))
 
   (define (am-function-call f bindings #!key (cotangents '()) (copy? #f) (into '())
                             (install-grads? #f))
@@ -1828,9 +1860,125 @@
                                 (binding-leaves b)))
                     bindings))
         (values (map (lambda (o)
-                       (cons (car o) (morphism->tensor (cdr o) (and copy? (not (assq (car o) into))))))
+                       (cons (car o)
+                             (if (device-array? (cdr o))
+                                 (morphism->tensor (device-get (cdr o)) #f)
+                                 (morphism->tensor (cdr o) (and copy? (not (assq (car o) into)))))))
                      outs)
                 grad-result))))
+
+  ;;;; Placed bindings.  am-function-place copies the bindings of a
+  ;;;; function to a device once, as device arrays, and keeps the layout
+  ;;;; and the differentiated names that the tensors give, so that later
+  ;;;; calls on those device arrays see the same lazy trees and compute the
+  ;;;; same gradients without reading the tensors again.
+
+  (define-record-type am-function-placed
+    (%make-am-function-placed function device layout grad-names arrays)
+    am-function-placed?
+    (function placed-function)
+    (device placed-device)
+    (layout placed-layout)
+    (grad-names placed-grad-names)
+    (arrays am-function-placed-arrays))   ; ((flat-name . device-array) ...)
+
+  (define (am-function-place f bindings device)
+    "BINDINGS of the compiled function F placed on DEVICE (a device of
+     array-morphisms-device-array), for am-function-call/async.
+
+     BINDINGS is an association list from argument names to strict
+     tensors, lazy tensors with concrete values, variable trees, or device
+     arrays.  Each tensor, and each leaf of each tree, is copied to DEVICE
+     as a device array; a device array is kept as it is.  The result also
+     records how the arguments are laid out and which of their leaves F
+     differentiates, as am-function-call would find them from the
+     tensors: the leaves of a tree in F's wrt whose tensors require grad,
+     and every tensor or device array in F's wrt.  Later changes to the
+     tensors are not seen by the device arrays.
+
+     am-function-placed-arrays gives the device arrays, as an association
+     list from flat names (root, or root/path for a tree leaf) to device
+     arrays."
+    (unless (am-function? f)
+      (error 'am-function-place "the first argument is not a compiled function made by make-am-function"))
+    (unless (device? device)
+      (error 'am-function-place "the device argument is not a device"))
+    (for-each (lambda (b)
+                (unless (and (pair? b) (symbol? (car b)))
+                  (error 'am-function-place "each binding must be a pair of an argument name and a value"))
+                (let ((v (cdr b)))
+                  (unless (or (tensor? v) (device-array? v) (list? v))
+                    (error 'am-function-place
+                           (sprintf "the binding ~a is not a tensor, a variable tree or a device array"
+                                    (car b))))))
+              bindings)
+    (let* ((wrt-root? (am-function-wrt-root? f))
+           (layout (map binding-layout bindings))
+           (grad-names (append-map (lambda (b) (binding-grad-names wrt-root? b)) bindings))
+           (arrays (append-map
+                    (lambda (b)
+                      (if (device-array? (cdr b))
+                          (list b)
+                          (map (lambda (l)
+                                 (cons (car l)
+                                       (device-put (tensor->morphism (cdr l)) device
+                                                   label: (symbol->string (car l)))))
+                               (binding-leaves b))))
+                    bindings)))
+      (%make-am-function-placed f device layout grad-names arrays)))
+
+  (define (replacement-value root v)
+    ;; The value bound for root ROOT given in replace:: a device array or a
+    ;; host array as it is, a tensor as a host array over its values.
+    (cond ((device-array? v) v)
+          ((concrete-array? v) v)
+          ((tensor? v) (tensor->morphism v))
+          (else (error 'am-function-call/async
+                       (sprintf "replace: the value for ~a is not a device array, a host array or a tensor"
+                                root)))))
+
+  (define (am-function-call/async f placed #!key (fetch '()) (replace '()))
+    "Evaluates the compiled function F on PLACED, bindings placed on a
+     device by am-function-place, without waiting for its work (see
+     ssa-function-call/async).  Returns three values: an association list
+     from output names to device arrays, or to array futures for the
+     names in FETCH; one from the flat names of the differentiated leaves
+     (root, or root/path for a tree leaf) to their gradients, as device
+     arrays; and the completion of the call.
+
+     REPLACE is an association list from names of tensor bindings to new
+     values for this call only: device arrays, such as the donated outputs
+     of the previous call, or host arrays and tensors, which the call
+     copies to the device.  The differentiated names stay those found when
+     the bindings were placed.  An output donated to an argument consumes
+     the device array bound to it, so the next call must replace that
+     argument."
+    (unless (am-function-placed? placed)
+      (error 'am-function-call/async "the bindings were not placed by am-function-place"))
+    (unless (eq? f (placed-function placed))
+      (error 'am-function-call/async "the bindings were placed for another compiled function"))
+    (let ((layout (placed-layout placed)))
+      (for-each (lambda (r)
+                  (unless (and (pair? r) (symbol? (car r)))
+                    (error 'am-function-call/async
+                           "replace: each entry must be a pair of an argument name and a value"))
+                  (let ((entry (assq (car r) layout)))
+                    (cond ((not entry)
+                           (error 'am-function-call/async
+                                  (sprintf "replace: ~a is not an argument of the placed bindings" (car r))))
+                          ((eq? (cadr entry) 'tree)
+                           (error 'am-function-call/async
+                                  (sprintf "replace: ~a is a variable tree; only tensor bindings can be replaced"
+                                           (car r)))))))
+                replace)
+      (let ((flat (map (lambda (a)
+                         (let ((r (assq (car a) replace)))
+                           (if r (cons (car a) (replacement-value (car r) (cdr r))) a)))
+                       (am-function-placed-arrays placed))))
+        (call-with-layout
+         f layout (placed-grad-names placed)
+         (lambda ()
+           (ssa-function-call/async (am-function-core f) flat fetch: fetch))))))
 
   (define (am-function->op f)
     "A procedure over strict tensors that computes F and records the
@@ -1850,7 +1998,7 @@
      the bound tensors must keep their values until backward! has run.
      Only F's build procedure, max-specializations, trace-with-arguments?
      and name are used: the node differentiates every bound tensor that
-     requires grad, whatever F's wrt, loss and cotangents."
+     requires grad, whatever F's wrt, scalar output and cotangents."
     (let* ((build (am-function-build f))
            (max-specs (car (am-function-options f)))
            (trace? (cadr (am-function-options f)))

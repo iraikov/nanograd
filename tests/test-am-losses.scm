@@ -49,7 +49,7 @@
 ;; respect to x.
 (define (loss-function loss)
   (make-am-function (lambda (args) `((loss . ,(loss (arg args 'x) args))))
-                    wrt: '(x) loss: 'loss))
+                    wrt: '(x) scalar-output: 'loss))
 
 ;; Runs F on X and EXTRA; compares the loss and the gradient of x with
 ;; those of the strict loss (STRICT-LOSS x).

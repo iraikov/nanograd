@@ -8,7 +8,10 @@
 ;;; am-function->op, and uses: truncated backpropagation through time,
 ;;; a teacher under stop-gradient, scalar loss weights, two losses over
 ;;; different parameters, gradients with respect to inputs, gradient
-;;; accumulation and a compiled optimizer step.
+;;; accumulation and a compiled optimizer step.  Bindings placed on the
+;;; host device as device arrays, called without waiting, with a donated
+;;; state and a fetched loss, give the outputs and gradients of the
+;;; tensor call.
 
 (import scheme (chicken base) (chicken format))
 (import test)
@@ -20,6 +23,12 @@
 (import (only nanograd-layer make-dense-spec make-sequential-spec make-tanh))
 (import nanograd-optimizer)
 (import nanograd-array-morphisms)
+(import (only (chicken condition) condition->list handle-exceptions get-condition-property))
+(import (only (chicken string) substring-index))
+(import (only datatype cases))
+(import array-morphisms-core)
+(import (only array-morphisms-device-array host-device device-array? device-get device-array-consumed?
+              array-future? future-value completion? block-until-ready!))
 
 ;;;; ============================================================
 ;;;; Helpers
@@ -87,7 +96,7 @@
     (test "the data vector is shared" 42.0 (f64vector-ref (tensor-data lw) 0))))
 
 (test-group "am-function: outputs and gradients against the strict path"
-  (let ((f (make-am-function net-build wrt: '(vars) loss: 'loss))
+  (let ((f (make-am-function net-build wrt: '(vars) scalar-output: 'loss))
         (vars (fresh-vars 2)))
     (for-each
      (lambda (k)
@@ -111,7 +120,7 @@
 (test-group "am-function: installed gradients and an AdamW step"
   (let* ((strict-vars (fresh-vars 3))
          (am-vars (fresh-vars 3))
-         (f (make-am-function net-build wrt: '(vars) loss: 'loss))
+         (f (make-am-function net-build wrt: '(vars) scalar-output: 'loss))
          (opt-strict (make-adamw (tree-leaves (vars-params strict-vars)) learning-rate: 0.01
                                  weight-decay: 0.1))
          (opt-am (make-adamw (tree-leaves (vars-params am-vars)) learning-rate: 0.01
@@ -147,7 +156,7 @@
       (test-assert "copy?: #t results keep their values after later calls"
         (close? ya (let-values (((l y) (strict-loss vars-a x))) (values-of y))))))
 
-  (let* ((f (make-am-function net-build wrt: '(vars) loss: 'loss))
+  (let* ((f (make-am-function net-build wrt: '(vars) scalar-output: 'loss))
          (vars (fresh-vars 6))
          (x (input-tensor 2 3 0.1))
          (lx (cdr (assq 'x (vars->lazy (list (cons 'x x)))))))
@@ -249,7 +258,7 @@
                  `((loss . ,(get-or-make-lazy (am:var+ (am:var-sum (am:var* h1 h1))
                                                        (am:var-sum (am:var* h2 h2)))))
                    (h . ,(get-or-make-lazy (am:var-stop-gradient h2))))))
-             wrt: '(wx wh) loss: 'loss))
+             wrt: '(wx wh) scalar-output: 'loss))
          (wx (strict-tensor (list-tabulate 12 (lambda (i) (* 0.4 (sin (+ 1.0 i))))) '(3 4) #t))
          (wh (strict-tensor (list-tabulate 16 (lambda (i) (* 0.3 (cos (+ 2.0 i))))) '(4 4) #t))
          (xs (list-tabulate 6 (lambda (t) (input-tensor 2 3 (* 0.1 t)))))
@@ -301,7 +310,7 @@
                       (t (am:var-stop-gradient (lazy-net (vars-params (cdr (assq 'teacher args))) x)))
                       (d (am:var- s t)))
                  `((loss . ,(get-or-make-lazy (am:var-sum (am:var* d d)))))))
-             wrt: '(student) loss: 'loss))
+             wrt: '(student) scalar-output: 'loss))
          (student (fresh-vars 15))
          (teacher (fresh-vars 16))
          (x (input-tensor 4 3 0.3)))
@@ -327,7 +336,7 @@
                      (b (lazy-tensor-morph-variable (cdr (assq 'b args)))))
                 `((loss . ,(get-or-make-lazy (am:var+ (am:var* a (am:var-sum (am:var* y y)))
                                                       (am:var* b (am:var-sum y))))))))
-            wrt: '(vars) loss: 'loss))
+            wrt: '(vars) scalar-output: 'loss))
         (vars (fresh-vars 17))
         (x (input-tensor 4 3 0.1)))
     (test-assert "changing the weights between calls changes the loss and gradients accordingly"
@@ -358,8 +367,8 @@
                                       (lazy-tensor-morph-variable (cdr (assq 'x args)))))
                          (h (lazy-dense (list (cons 'head (vars-params (cdr (assq 'head args))))) 'head y)))
                     `((loss . ,(get-or-make-lazy (am:var-sum (am:var* h h))))))))
-         (f-body (make-am-function build wrt: '(body) loss: 'loss))
-         (f-head (make-am-function build wrt: '(head) loss: 'loss))
+         (f-body (make-am-function build wrt: '(body) scalar-output: 'loss))
+         (f-head (make-am-function build wrt: '(head) scalar-output: 'loss))
          (body (fresh-vars 18))
          (head (layer-init head-spec rng: (make-rng 19)))
          (x (input-tensor 4 3 0.5))
@@ -379,7 +388,7 @@
         (and (equal? (map car g1) '(body)) (equal? (map car g2) '(head)))))))
 
 (test-group "gradients with respect to an input"
-  (let* ((f (make-am-function net-build wrt: '(x) loss: 'loss))
+  (let* ((f (make-am-function net-build wrt: '(x) scalar-output: 'loss))
          (vars (fresh-vars 20))
          (x (input-tensor 2 3 0.2))
          (loss-at (lambda (data)
@@ -398,7 +407,7 @@
 (test-group "gradient accumulation over micro-batches"
   ;; The loss sum(y^2) adds over rows, so the gradients of three calls on
   ;; two rows each add up to those of one call on all six.
-  (let* ((f (make-am-function net-build wrt: '(vars) loss: 'loss))
+  (let* ((f (make-am-function net-build wrt: '(vars) scalar-output: 'loss))
          (vars (fresh-vars 21))
          (rows (list-tabulate 18 (lambda (i) (sin (* 0.37 (+ i 1))))))
          (batch (lambda (from n) (make-base-tensor (list->f64vector (take (drop rows (* 3 from)) (* 3 n)))
@@ -456,5 +465,98 @@
                           into: `((p . ,p) (m . ,m) (v . ,v)))))
     (test-assert "four steps written into the parameter equal nanograd's AdamW"
       (close? (values-of p) (values-of p-ref) 1e-12))))
+
+;;;; ============================================================
+;;;; Placed bindings and calls that do not wait
+;;;; ============================================================
+
+(define (array-values m)
+  (cases array-morphism m
+    (concrete-array (data shape strides offset dtype alloc-id batch-axis)
+      (map (lambda (i)
+             (typed-vector-ref data dtype
+                               (multi-to-linear-index (linear-to-multi-index i shape) strides offset)))
+           (iota (shape-size shape))))
+    (else (error 'array-values "not a concrete array"))))
+
+(define (device-values v)
+  (cond ((device-array? v) (array-values (device-get v)))
+        ((array-future? v) (array-values (future-value v)))
+        (else (error 'device-values "not a device array or an array future"))))
+
+(define (error-message thunk)
+  (handle-exceptions e (get-condition-property e 'exn 'message "") (thunk) #f))
+
+;; A network with a state argument h of the output's shape: the output
+;; h-next = tanh(y + h) can be written over h.
+(define (state-build args)
+  (let* ((params (vars-params (cdr (assq 'vars args))))
+         (x (lazy-tensor-morph-variable (cdr (assq 'x args))))
+         (h (lazy-tensor-morph-variable (cdr (assq 'h args))))
+         (y (lazy-net params x))
+         (h-next (am:var-tanh (am:var+ y h))))
+    `((loss . ,(get-or-make-lazy (am:var+ (am:var-sum (am:var* y y)) (am:var-sum (am:var* h-next h-next)))))
+      (y . ,(get-or-make-lazy y))
+      (h-next . ,(get-or-make-lazy h-next)))))
+
+(define (state-tensor offset)
+  (make-base-tensor (list->f64vector (list-tabulate 8 (lambda (i) (* 0.4 (cos (+ offset (* 0.3 i)))))))
+                    '(4 2) 'f64 #f))
+
+(define (flat-leaf-name path)
+  (string->symbol (string-append "vars/" (path->string (cons 'params path)))))
+
+(test-group "am-function-call/async on placed bindings"
+  (let* ((f (make-am-function state-build wrt: '(vars h) scalar-output: 'loss donate: '((h-next . h))))
+         (vars (fresh-vars 11))
+         (x (input-tensor 4 3 0.25))
+         (h (state-tensor 0.0))
+         (paths (map car (tree-paths (vars-params vars))))
+         (placed (am-function-place f `((vars . ,vars) (x . ,x) (h . ,h)) (host-device)))
+         (arrays (am-function-placed-arrays placed)))
+    (test-assert "every leaf is a device array under its flat name"
+      (and (every (lambda (p) (device-array? (cdr (assq (flat-leaf-name p) arrays)))) paths)
+           (device-array? (cdr (assq 'x arrays)))
+           (device-array? (cdr (assq 'h arrays)))))
+    (let loop ((k 0) (h h) (replace '()) (h-array (cdr (assq 'h arrays))))
+      (when (< k 2)
+        (let-values (((ref-outs ref-grads) (am-function-call f `((vars . ,vars) (x . ,x) (h . ,h)) copy?: #t))
+                     ((outs grads completion) (am-function-call/async f placed fetch: '(loss) replace: replace)))
+          (test-assert (sprintf "call ~a: a completion, a fetched future and device arrays" k)
+            (and (completion? completion)
+                 (array-future? (cdr (assq 'loss outs)))
+                 (device-array? (cdr (assq 'y outs)))
+                 (device-array? (cdr (assq 'h-next outs)))))
+          (block-until-ready! completion)
+          (test-assert (sprintf "call ~a: the donated argument is consumed" k)
+            (device-array-consumed? h-array))
+          (test-assert (sprintf "call ~a: outputs equal those of am-function-call" k)
+            (every (lambda (n) (equal? (device-values (cdr (assq n outs))) (values-of (cdr (assq n ref-outs)))))
+                   '(loss y h-next)))
+          (test-assert (sprintf "call ~a: parameter gradients equal those of am-function-call" k)
+            (let ((g (vars-params (cdr (assq 'vars ref-grads)))))
+              (every (lambda (p)
+                       (equal? (device-values (cdr (assq (flat-leaf-name p) grads)))
+                               (values-of (tree-ref g p))))
+                     paths)))
+          (test-assert (sprintf "call ~a: the gradient of the state equals that of am-function-call" k)
+            (equal? (device-values (cdr (assq 'h grads))) (values-of (cdr (assq 'h ref-grads)))))
+          ;; The next call takes the donated output in place of h.
+          (let ((h-next (cdr (assq 'h-next outs))))
+            (loop (+ k 1) (cdr (assq 'h-next ref-outs)) `((h . ,h-next)) h-next)))))
+    (test "one specialization for the placed calls and the tensor calls"
+          1 (length (am-function-specializations f)))
+    (test-assert "replace: an argument that is not bound is refused by name"
+      (let ((m (error-message (lambda () (am-function-call/async f placed replace: `((w . ,x)))))))
+        (and m (substring-index "replace: w is not an argument" m))))
+    (test-assert "replace: a variable tree is refused by name"
+      (let ((m (error-message (lambda () (am-function-call/async f placed replace: `((vars . ,vars)))))))
+        (and m (substring-index "vars is a variable tree" m))))
+    (test-assert "placed bindings are tied to their function"
+      (let ((m (error-message (lambda () (am-function-call/async (make-am-function state-build) placed)))))
+        (and m (substring-index "another compiled function" m))))
+    (test-assert "a binding that is not a tensor, a tree or a device array is refused by name"
+      (let ((m (error-message (lambda () (am-function-place f `((x . 3)) (host-device))))))
+        (and m (substring-index "the binding x is not" m))))))
 
 (test-exit)
