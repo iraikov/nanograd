@@ -70,6 +70,8 @@
    am-function-placed?
    am-function-placed-arrays
    am-function-call/async
+   am-function-scalar-output
+   am-binding-leaves
    am-function-specializations
    am-function-stats
    am-function-forget!
@@ -1763,6 +1765,20 @@
           (move-memory! g current (* n (dtype-bytes dtype)))
           (set-grad! t (copy-typed-vector g dtype)))))
 
+  (define (am-function-scalar-output f)
+    "The name of the scalar output of the compiled function F, whose
+     gradients a call computes, or #f."
+    (ssa-function-scalar-output (am-function-core f)))
+
+  (define (am-binding-leaves b)
+    "The leaves of the binding B, a pair of an argument name and a tensor
+     or a variable tree, as pairs (flat-name . tensor) in tree order: a
+     tensor is one leaf named by the argument, a tree one leaf per tensor,
+     named root/path (such as vars/params/l0/weight).  These are the names
+     of the device arrays of am-function-place and of the gradients of
+     am-function-call/async."
+    (binding-leaves b))
+
   (define (binding-leaves b)
     ;; The leaves of binding B as (flat-name . tensor), in tree order.
     (let ((root (car b)) (v (cdr b)))
@@ -1882,14 +1898,18 @@
     (grad-names placed-grad-names)
     (arrays am-function-placed-arrays))   ; ((flat-name . device-array) ...)
 
-  (define (am-function-place f bindings device)
+  (define (am-function-place f bindings device #!key (arrays '()))
     "BINDINGS of the compiled function F placed on DEVICE (a device of
      array-morphisms-device-array), for am-function-call/async.
 
      BINDINGS is an association list from argument names to strict
      tensors, lazy tensors with concrete values, variable trees, or device
      arrays.  Each tensor, and each leaf of each tree, is copied to DEVICE
-     as a device array; a device array is kept as it is.  The result also
+     as a device array; a device array is kept as it is.  ARRAYS is an
+     association list from flat names (root, or root/path for a tree leaf,
+     see am-binding-leaves) to device arrays already on DEVICE, such as the
+     parameters of a training state: those leaves take these device arrays
+     instead of copies.  The result also
      records how the arguments are laid out and which of their leaves F
      differentiates, as am-function-call would find them from the
      tensors: the leaves of a tree in F's wrt whose tensors require grad,
@@ -1915,24 +1935,32 @@
     (let* ((wrt-root? (am-function-wrt-root? f))
            (layout (map binding-layout bindings))
            (grad-names (append-map (lambda (b) (binding-grad-names wrt-root? b)) bindings))
-           (arrays (append-map
+           (placed (append-map
                     (lambda (b)
                       (if (device-array? (cdr b))
                           (list b)
                           (map (lambda (l)
                                  (cons (car l)
-                                       (device-put (tensor->morphism (cdr l)) device
-                                                   label: (symbol->string (car l)))))
+                                       (cond ((assq (car l) arrays) => cdr)
+                                             (else (device-put (tensor->morphism (cdr l)) device
+                                                               label: (symbol->string (car l)))))))
                                (binding-leaves b))))
                     bindings)))
-      (%make-am-function-placed f device layout grad-names arrays)))
+      (for-each (lambda (a)
+                  (unless (assq (car a) placed)
+                    (error 'am-function-place
+                           (sprintf "arrays: ~a is not the flat name of a leaf of the bindings" (car a))))
+                  (unless (device-array? (cdr a))
+                    (error 'am-function-place (sprintf "arrays: the value for ~a is not a device array" (car a)))))
+                arrays)
+      (%make-am-function-placed f device layout grad-names placed)))
 
   (define (replacement-value root v)
     ;; The value bound for root ROOT given in replace:: a device array or a
     ;; host array as it is, a tensor as a host array over its values.
     (cond ((device-array? v) v)
-          ((concrete-array? v) v)
           ((tensor? v) (tensor->morphism v))
+          ((and (array-morphism? v) (concrete-array? v)) v)
           (else (error 'am-function-call/async
                        (sprintf "replace: the value for ~a is not a device array, a host array or a tensor"
                                 root)))))
@@ -1946,11 +1974,13 @@
      (root, or root/path for a tree leaf) to their gradients, as device
      arrays; and the completion of the call.
 
-     REPLACE is an association list from names of tensor bindings to new
-     values for this call only: device arrays, such as the donated outputs
-     of the previous call, or host arrays and tensors, which the call
-     copies to the device.  The differentiated names stay those found when
-     the bindings were placed.  An output donated to an argument consumes
+     REPLACE is an association list from names of tensor bindings, or flat
+     names of tree leaves (root/path, see am-binding-leaves), to new values
+     for this call only: device arrays, such as the donated outputs of the
+     previous call or parameters updated on the device, or host arrays and
+     tensors, which the call copies to the device.  A whole tree cannot be
+     replaced; its leaves can.  The differentiated names stay those found
+     when the bindings were placed.  An output donated to an argument consumes
      the device array bound to it, so the next call must replace that
      argument."
     (unless (am-function-placed? placed)
@@ -1963,13 +1993,13 @@
                     (error 'am-function-call/async
                            "replace: each entry must be a pair of an argument name and a value"))
                   (let ((entry (assq (car r) layout)))
-                    (cond ((not entry)
+                    (cond ((and entry (eq? (cadr entry) 'tree))
                            (error 'am-function-call/async
-                                  (sprintf "replace: ~a is not an argument of the placed bindings" (car r))))
-                          ((eq? (cadr entry) 'tree)
+                                  (sprintf "replace: ~a is a variable tree; replace its leaves by their flat names, such as ~a"
+                                           (car r) (car (cadddr entry)))))
+                          ((not (assq (car r) (am-function-placed-arrays placed)))
                            (error 'am-function-call/async
-                                  (sprintf "replace: ~a is a variable tree; only tensor bindings can be replaced"
-                                           (car r)))))))
+                                  (sprintf "replace: ~a is not an argument or a tree leaf of the placed bindings" (car r)))))))
                 replace)
       (let ((flat (map (lambda (a)
                          (let ((r (assq (car a) replace)))

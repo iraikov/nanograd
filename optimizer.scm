@@ -13,6 +13,9 @@
    optimizer-state optimizer-buffers load-optimizer-state!
    optimizer->serializable restore-optimizer!
 
+   ;; Descriptions for updates computed elsewhere (nanograd-device-train)
+   optimizer-parameters optimizer-update-rule
+
    ;; Whole-vector update kernels
    register-optimizer-kernel! optimizer-kernel
    )
@@ -85,6 +88,18 @@
   (define-operation (optimizer-state opt))
   (define-operation (optimizer-buffers opt))
   (define-operation (load-optimizer-state! opt state buffers))
+
+  ;; The list of parameter tensors the optimizer updates, in the order of
+  ;; optimizer-buffers.
+  (define-operation (optimizer-parameters opt))
+
+  ;; A description of the optimizer's update, for code that computes the
+  ;; same update elsewhere, such as on a device (nanograd-device-train):
+  ;; an association list with (kind . sgd), (kind . adam) or (kind .
+  ;; rmsprop), (state . names), the names of the buffers optimizer-buffers
+  ;; gives per parameter, in that order, and the entries of
+  ;; optimizer-state.  #f for an optimizer without such a description.
+  (define-operation (optimizer-update-rule opt) #f)
 
   ;; Saving and restoring an optimizer.  optimizer-buffers returns one
   ;; entry per parameter, in the order of the parameter list given to
@@ -208,6 +223,13 @@
        ((optimizer-buffers self)
         (map buffers-of parameters))
 
+       ((optimizer-parameters self) parameters)
+
+       ((optimizer-update-rule self)
+        `((kind . sgd)
+          (state . ,(if (> mom 0.0) '(velocity) '()))
+          ,@(optimizer-state self)))
+
        ((load-optimizer-state! self state buffers)
         (set! lr (state-value state 'learning-rate lr))
         (restore-buffers! parameters buffers buffers-of))
@@ -319,6 +341,11 @@
 
        ((optimizer-buffers self)
         (map buffers-of parameters))
+
+       ((optimizer-parameters self) parameters)
+
+       ((optimizer-update-rule self)
+        `((kind . adam) (state . (m v)) ,@(optimizer-state self)))
 
        ((load-optimizer-state! self state buffers)
         (set! lr (state-value state 'learning-rate lr))
@@ -474,6 +501,13 @@
 
        ((optimizer-buffers self)
         (map buffers-of parameters))
+
+       ((optimizer-parameters self) parameters)
+
+       ((optimizer-update-rule self)
+        `((kind . rmsprop)
+          (state . ,(if (> mom 0.0) '(square-avg momentum) '(square-avg)))
+          ,@(optimizer-state self)))
 
        ((load-optimizer-state! self state buffers)
         (set! lr (state-value state 'learning-rate lr))

@@ -36,6 +36,10 @@
                         (source "array-morphisms-nanograd.scm")
                         (csc-options "-O2" "-d1")
                         (component-dependencies nanograd-autograd nanograd-layer nanograd-spec))
+             (extension nanograd-device-train (source "device-train.scm")
+                        (csc-options "-O2" "-d1")
+                        (component-dependencies nanograd-autograd nanograd-optimizer
+                                                nanograd-array-morphisms))
              )
 
  (test-dependencies test)

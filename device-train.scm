@@ -1,0 +1,610 @@
+;;;; device-train.scm - training state kept on a compute device
+;;;
+;;; A training state holds what a training loop changes from step to
+;;; step, on one device: the parameters, the optimizer's state (Adam's
+;;; moments, SGD's velocity, RMSprop's averages), and optionally an
+;;; exponential moving average (EMA) of the parameters.  Each is a device
+;;; array (array-morphisms-device-array) for the whole run.  The host
+;;; tensors the state was made from are copies taken at known times
+;;; (device-train-sync!), never mirrors kept up to date.
+;;;
+;;; One update step runs as one compiled function on the device, the
+;;; update function.  From the parameters, their gradients, the optimizer
+;;; state and the EMA it computes, in this order:
+;;;
+;;;   1. the global norm of the gradients, sqrt(sum of g^2 over every
+;;;      element of every gradient), returned as the output grad-norm;
+;;;   2. with max-grad-norm, every gradient scaled by max-grad-norm / norm
+;;;      when the norm is larger (clip-gradients-by-norm! of
+;;;      nanograd-training);
+;;;   3. the optimizer's update of each parameter and its state;
+;;;   4. with learning-rate-scales, each parameter's update scaled by its
+;;;      factor: p_before + f (p_after - p_before);
+;;;   5. with ema-decay d, each EMA parameter e := d e + (1 - d) p.
+;;;
+;;; The new parameters, state and EMA are written over the device arrays
+;;; of the old ones (donation), so the device keeps one copy of each.
+;;; The values that change from step to step, such as the learning rate
+;;; and Adam's bias corrections, are an argument of the function, not
+;;; constants compiled into it.
+;;;
+;;; The arithmetic is that of nanograd's optimizers written element by
+;;; element: each step of an update is computed in double precision and
+;;; rounded as storing it in the parameter's dtype rounds it, in the order
+;;; of operations of optimizer.scm, nanograd-training's clipping and the
+;;; EMA of nanograd-trm.  For Adam with parameter p, gradient g, moments m
+;;; and v at step t:
+;;;
+;;;   g := g + wd p                  (Adam, when wd > 0)
+;;;   p := (1 - lr wd) p             (AdamW, when wd > 0)
+;;;   m := b1 m,  then  m := m + (1 - b1) g
+;;;   v := b2 v,  then  v := v + ((1 - b2) g) g
+;;;   p := p - (lr (m / bc1)) / (sqrt(v / bc2) + eps)
+;;;
+;;; with bc1 = 1 - b1^t and bc2 = 1 - b2^t.  (The host optimizers do some
+;;; of these steps with BLAS calls, which may round differently, for
+;;; example with a fused multiply-add.)
+;;;
+;;; Everything goes through the backend-agnostic interface of
+;;; array-morphisms, so the same state trains on the host device and on
+;;; any device whose backend the application registered.
+;;;
+;;;   (define st (make-device-train-state dev `((vars . ,vars)) opt
+;;;                                       max-grad-norm: 1.0 ema-decay: 0.999))
+;;;   (device-train-update! st grads)    ; grads from am-function-call/async
+;;;   (device-train-sync! st)            ; parameters and moments to the host
+;;;
+;;; A device trainer (make-am-device-trainer) runs the whole step of a
+;;; compiled function (make-am-function): the call on the state's
+;;; parameters, then the update, without waiting for the device.
+
+(module nanograd-device-train
+
+  (;; training state
+   make-device-train-state device-train-state?
+   device-train-update! device-train-arrays device-train-ema-arrays
+   device-train-trained-names device-train-step-count device-train-device
+   device-train-sync! device-train-load! device-train-ema-get
+   device-train-update-function
+
+   ;; a training loop for one compiled function
+   make-am-device-trainer am-device-trainer? am-device-trainer-step!
+   am-device-trainer-state am-device-trainer-sync!)
+
+  (import scheme
+          (chicken base)
+          (chicken format)
+          (only (chicken string) string-intersperse)
+          srfi-1
+          srfi-4
+          yasos
+          (only array-morphisms-core make-morphism morph-from-list array-morphism? concrete-array?)
+          (only array-morphisms-basic-ops morph+ morph- morph* morph/ morph-sqrt morph-cast
+                morph-where morph> morph-reduce)
+          (only array-morphisms-structural-ops morph-slice morph-reshape)
+          (only array-morphisms-grad var-value)
+          (only array-morphisms-function make-ssa-function ssa-function-call/async)
+          (only array-morphisms-ssa segop-fusion)
+          (only array-morphisms-device-array device? host-device? device-label device-put device-copy device-get
+                device-array? device-array-shape device-array-dtype device-array-device
+                device-array-free! device-array-live? block-until-ready!)
+          nanograd-autograd
+          nanograd-optimizer
+          (only nanograd-array-morphisms am-binding-leaves am-function? am-function-place
+                am-function-call/async am-function-scalar-output))
+
+  ;;; ================================================================
+  ;;; Helpers
+  ;;; ================================================================
+
+  (define (alist-value alist key default)
+    (let ((e (assq key alist))) (if e (cdr e) default)))
+
+  (define (prefixed prefix name)
+    (string->symbol (string-append prefix "/" (symbol->string name))))
+
+  ;; The host array over the data of tensor t, sharing its vector.
+  (define (tensor-array t)
+    (make-morphism (tensor-data t) (tensor-shape t) (tensor-dtype t)))
+
+  ;; The host array a value given for a leaf stands for: a tensor's data,
+  ;; or an array as it is.
+  (define (host-array who name v)
+    (cond ((tensor? v) (tensor-array v))
+          ((array-morphism? v) v)
+          (else (error who (sprintf "the value for ~a is not a tensor or an array" name)))))
+
+  ;; The part of flat name name after its root: the path of a tree leaf
+  ;; (params/l0/weight for vars/params/l0/weight), or the name itself for
+  ;; a tensor binding.
+  (define (leaf-path name)
+    (let* ((s (symbol->string name))
+           (i (let loop ((i 0)) (cond ((= i (string-length s)) #f)
+                                      ((char=? (string-ref s i) #\/) i)
+                                      (else (loop (+ i 1)))))))
+      (if i (substring s (+ i 1) (string-length s)) s)))
+
+  ;; The factor of learning-rate-scales for the leaf named name: that of
+  ;; the first entry (prefix factor) whose prefix starts one of the
+  ;; leaf's names, else 1.  The names are its flat name, its path after
+  ;; the root, and for a leaf of the trainable part of a variable tree its
+  ;; path inside that part: vars/params/q-head/weight, params/q-head/weight
+  ;; and q-head/weight.
+  (define (leaf-factor scales name)
+    (let* ((path (leaf-path name))
+           (starts? (lambda (prefix s) (and (<= (string-length prefix) (string-length s))
+                                            (string=? prefix (substring s 0 (string-length prefix))))))
+           (names (append (list (symbol->string name) path)
+                          (if (starts? "params/" path) (list (substring path 7 (string-length path))) '())))
+           (hit (find (lambda (e) (any (lambda (n) (starts? (car e) n)) names)) scales)))
+      (if hit (exact->inexact (cadr hit)) 1.0)))
+
+  ;;; ================================================================
+  ;;; The update function
+  ;;; ================================================================
+
+  ;; The per-step values, the argument hyper of the update function: an
+  ;; f64 vector with these entries.
+  ;;   0 learning rate          1 1 - b1^t (Adam)      2 1 - b2^t (Adam)
+  ;;   3 max-grad-norm          4 EMA decay
+  ;;   5 b1 (Adam), momentum (SGD), alpha (RMSprop)
+  ;;   6 b2 (Adam), momentum (RMSprop)
+  ;;   7 epsilon                8 weight decay
+  (define hyper-length 9)
+
+  ;; The form of the update, fixed when the function is compiled:
+  ;;   kind        sgd, adam or rmsprop
+  ;;   decay?      the weight decay is positive
+  ;;   decoupled?  AdamW: the decay scales the parameter
+  ;;   momentum?   SGD or RMSprop with a positive momentum
+  ;;   nesterov?   SGD with Nesterov momentum
+  ;;   clip?       gradients are clipped by their global norm
+  ;;   ema?        an EMA is kept
+  ;;   leaves      ((name dtype factor state-names) ...)
+  (define-record-type update-form
+    (make-update-form kind decay? decoupled? momentum? nesterov? clip? ema? leaves)
+    update-form?
+    (kind form-kind) (decay? form-decay?) (decoupled? form-decoupled?)
+    (momentum? form-momentum?) (nesterov? form-nesterov?) (clip? form-clip?)
+    (ema? form-ema?) (leaves form-leaves))
+
+  ;; The build procedure of the update function of form.
+  (define (update-build form)
+    (lambda (args)
+      (let* ((arg (lambda (name) (var-value (cdr (assq name args)))))
+             (hyper (arg 'hyper))
+             (h (lambda (i) (morph-slice hyper (list i) (list (+ i 1)))))
+             (one (morph-from-list '(1.0) '(1) 'f64))
+             (lr (h 0)) (bc1 (h 1)) (bc2 (h 2)) (max-norm (h 3)) (decay (h 4))
+             (k5 (h 5)) (k6 (h 6)) (eps (h 7)) (wd (h 8))
+             (leaves (form-leaves form))
+             (up (lambda (x dt) (if (eq? dt 'f64) x (morph-cast x 'f64))))
+             (grads64 (map (lambda (l) (up (arg (prefixed "g" (car l))) (cadr l))) leaves))
+             ;; 1. the global norm, accumulated leaf by leaf
+             (total (fold (lambda (g acc) (morph+ acc (morph-reduce 'sum (morph* g g))))
+                          (morph-reduce 'sum (morph* (car grads64) (car grads64)))
+                          (cdr grads64)))
+             (norm (morph-reshape (morph-sqrt total) '(1)))
+             ;; 2. the scale of the clipped gradients
+             (scale (and (form-clip? form)
+                         (morph-where (morph> norm max-norm) (morph/ max-norm norm) one))))
+        (cons
+         (cons 'grad-norm norm)
+         (append-map
+          (lambda (l g64)
+            (let* ((name (car l)) (dt (cadr l)) (factor (caddr l)) (state-names (cadddr l))
+                   (store (lambda (x) (if (eq? dt 'f64) x (morph-cast x dt))))
+                   (p (up (arg (prefixed "p" name)) dt))
+                   (state (map (lambda (s) (up (arg (prefixed (symbol->string s) name)) dt)) state-names))
+                   (g (if scale (store (morph* g64 scale)) g64))
+                   (new (case (form-kind form)
+                          ((adam) (adam-update form p g state lr bc1 bc2 k5 k6 eps wd one store))
+                          ((sgd) (sgd-update form p g state lr k5 wd store))
+                          ((rmsprop) (rmsprop-update form p g state lr k5 k6 eps wd one store
+                                                     (lambda (x) (up x dt))))))
+                   (p-new (car new))
+                   (p-scaled (if (= factor 1.0)
+                                 p-new
+                                 (store (morph+ p (morph* (morph-from-list (list factor) '(1) 'f64)
+                                                          (morph- (up p-new dt) p))))))
+                   (ema (and (form-ema? form)
+                             (let ((e (up (arg (prefixed "ema" name)) dt)))
+                               (store (morph+ (morph* decay e) (morph* (morph- one decay) (up p-scaled dt))))))))
+              (append (list (cons (prefixed "p" name) p-scaled))
+                      (map (lambda (s v) (cons (prefixed (symbol->string s) name) v)) state-names (cdr new))
+                      (if ema (list (cons (prefixed "ema" name) ema)) '()))))
+          leaves grads64)))))
+
+  ;; Each update procedure takes the parameter p, the gradient g and the
+  ;; state as f64 arrays and returns the list (p state ...) of new values,
+  ;; each rounded by store to the parameter's dtype.  A rounded value used
+  ;; again enters a binary operation with an f64 operand, which computes in
+  ;; double precision; a unary operation on it would keep its dtype, so it
+  ;; is widened first.
+  (define (adam-update form p g state lr bc1 bc2 b1 b2 eps wd one store)
+    (let* ((m (car state)) (v (cadr state))
+           (g (if (and (form-decay? form) (not (form-decoupled? form)))
+                  (store (morph+ g (morph* wd p)))
+                  g))
+           (p (if (and (form-decay? form) (form-decoupled? form))
+                  (store (morph* (morph- one (morph* lr wd)) p))
+                  p))
+           (m1 (store (morph* b1 m)))
+           (m2 (store (morph+ m1 (morph* (morph- one b1) g))))
+           (v1 (store (morph* b2 v)))
+           (v2 (store (morph+ v1 (morph* (morph* (morph- one b2) g) g))))
+           (p2 (store (morph- p (morph/ (morph* lr (morph/ m2 bc1))
+                                        (morph+ (morph-sqrt (morph/ v2 bc2)) eps))))))
+      (list p2 m2 v2)))
+
+  (define (sgd-update form p g state lr mom wd store)
+    (let* ((g (if (form-decay? form) (store (morph+ g (morph* wd p))) g))
+           ;; p + (-lr) x, as BLAS axpy writes it; equal to p - lr x.
+           (step (lambda (x) (store (morph- p (morph* lr x))))))
+      (if (form-momentum? form)
+          (let* ((v (car state))
+                 (v1 (store (morph* mom v)))
+                 (v2 (store (morph+ v1 g))))
+            (if (form-nesterov? form)
+                (let* ((u1 (store (morph* mom v2)))
+                       (u2 (store (morph+ u1 g))))
+                  (list (step u2) v2))
+                (list (step v2) v2)))
+          (list (step g)))))
+
+  (define (rmsprop-update form p g state lr alpha mom eps wd one store widen)
+    (let* ((g (if (form-decay? form) (store (morph+ g (morph* wd p))) g))
+           (v (car state))
+           (v1 (store (morph* alpha v)))
+           (v2 (store (morph+ v1 (morph* (morph* (morph- one alpha) g) g))))
+           ;; The square root of the stored average, in double precision.
+           (step (morph/ (morph* lr g) (morph+ (morph-sqrt (widen v2)) eps))))
+      (if (form-momentum? form)
+          (let* ((b (cadr state))
+                 (b-new (morph+ (morph* mom b) step)))
+            ;; The parameter takes the new momentum before it is rounded.
+            (list (store (morph- p b-new)) v2 (store b-new)))
+          (list (store (morph- p step)) v2))))
+
+  ;; The update function of form, with every output donated to the
+  ;; argument of the same name.
+  (define (make-update-function form name)
+    (let ((donated (append-map (lambda (l)
+                                 (append (list (prefixed "p" (car l)))
+                                         (map (lambda (s) (prefixed (symbol->string s) (car l))) (cadddr l))
+                                         (if (form-ema? form) (list (prefixed "ema" (car l))) '())))
+                               (form-leaves form))))
+      (make-ssa-function (update-build form)
+                         name: name
+                         donate: (map (lambda (n) (cons n n)) donated))))
+
+  ;;; ================================================================
+  ;;; The training state
+  ;;; ================================================================
+
+  (define-predicate device-train-state?)
+  ;; Operations with keyword arguments are procedures over these.
+  (define-operation (%device-train-update! st grads learning-rate ema-decay))
+  (define-operation (device-train-arrays st))
+  (define-operation (device-train-ema-arrays st))
+  (define-operation (device-train-trained-names st))
+  (define-operation (device-train-step-count st))
+  (define-operation (device-train-device st))
+  (define-operation (%device-train-sync! st params? optimizer?))
+  (define-operation (%device-train-load! st ema))
+  (define-operation (device-train-ema-get st))
+  (define-operation (device-train-update-function st))
+
+  (define (device-train-update! st grads #!key (learning-rate #f) (ema-decay #f))
+    (%device-train-update! st grads learning-rate ema-decay))
+  (define (device-train-sync! st #!key (params #t) (optimizer #t))
+    (%device-train-sync! st params optimizer))
+  (define (device-train-load! st #!key (ema #f))
+    (%device-train-load! st ema))
+
+  (define (make-device-train-state device params optimizer
+                                   #!key (max-grad-norm #f) (ema-decay #f) (ema-init '())
+                                   (learning-rate-scales '()) (name 'train-update))
+    "A training state on DEVICE for the parameters PARAMS, updated by the
+     nanograd optimizer OPTIMIZER (make-sgd, make-adam, make-adamw or
+     make-rmsprop).
+
+     PARAMS is an association list from argument names to tensors or
+     variable trees, as bound to a compiled function.  Every tensor leaf
+     is copied to DEVICE once, as a device array named by its flat name
+     (see am-binding-leaves).  The leaves whose tensors require grad are
+     trained; OPTIMIZER must update each of them, and its buffers (zeros
+     for a new optimizer, or a restored state) are copied to DEVICE too.
+
+     MAX-GRAD-NORM, when a number, clips the gradients to that global norm.
+     EMA-DECAY, when a number, keeps an EMA of the trained parameters,
+     starting from copies of them, or from the arrays or tensors of
+     EMA-INIT, an association list from flat names.  LEARNING-RATE-SCALES
+     is a list of (prefix factor) lists: a leaf whose flat name (such as
+     vars/params/l0/weight), path after the root (params/l0/weight) or
+     path inside the trainable part of a variable tree (l0/weight) starts
+     with prefix takes factor times the update the optimizer gives it, the
+     first match winning.  NAME
+     names the update function in messages.
+
+     Operations:
+       (device-train-update! st grads #!key learning-rate ema-decay)
+           queues one update with GRADS, an association list from flat
+           names to device arrays of DEVICE holding every trained leaf's
+           gradient (am-function-call/async gives them), and returns the
+           gradients' global norm before clipping as an array future.  It
+           does not wait for the device; the gradients are only read.
+           LEARNING-RATE, when given, becomes the optimizer's learning rate
+           first; EMA-DECAY replaces the state's EMA decay for this update
+           only (an error when the state keeps no EMA).
+       (device-train-arrays st)       ((flat-name . device array) ...) of
+                                      every leaf, current after updates
+       (device-train-ema-arrays st)   the same for the EMA, () without one
+       (device-train-trained-names st)
+       (device-train-step-count st)   updates so far (Adam's t)
+       (device-train-device st)
+       (device-train-sync! st #!key (params #t) (optimizer #t))
+           copies the parameters into the data of their tensors and the
+           optimizer state into the optimizer's buffers, waiting for the
+           updates queued, and sets the optimizer's step count
+       (device-train-ema-get st)      ((flat-name . host array) ...) of the EMA
+       (device-train-load! st #!key ema)
+           copies the tensors' data and the optimizer's buffers to new
+           device arrays after the caller changed them (EMA, when given,
+           as for EMA-INIT), once the updates queued have finished
+       (device-train-update-function st)  the compiled update function"
+    (unless (device? device) (error 'make-device-train-state "the device argument is not a device" device))
+    (let ((rule (optimizer-update-rule optimizer)))
+      (unless rule
+        (error 'make-device-train-state "the optimizer gives no update rule (optimizer-update-rule)"))
+      (unless (and (list? params) (every (lambda (b) (and (pair? b) (symbol? (car b)))) params))
+        (error 'make-device-train-state "params must be an association list from argument names to tensors or variable trees"))
+      (let* ((kind (alist-value rule 'kind #f))
+             (state-names (alist-value rule 'state '()))
+             (leaves (append-map (lambda (b)
+                                   (if (tensor? (cdr b)) (list b) (am-binding-leaves b)))
+                                 params))
+             (trained (filter (lambda (l) (tensor-requires-grad? (cdr l))) leaves))
+             (opt-params (optimizer-parameters optimizer))
+             (positions (map (lambda (l)
+                               (or (list-index (lambda (p) (eq? p (cdr l))) opt-params)
+                                   (error 'make-device-train-state
+                                          (sprintf "the optimizer does not update the parameter ~a" (car l)))))
+                             trained))
+             (_ (for-each (lambda (l)
+                            (unless (memq (tensor-dtype (cdr l)) '(f32 f64))
+                              (error 'make-device-train-state
+                                     (sprintf "the parameter ~a is ~a; only f32 and f64 parameters are trained"
+                                              (car l) (tensor-dtype (cdr l))))))
+                          trained))
+             (decay (exact->inexact (alist-value rule 'weight-decay 0.0)))
+             (momentum (exact->inexact (alist-value rule 'momentum 0.0)))
+             (form (make-update-form kind (> decay 0.0) (and (alist-value rule 'decoupled-weight-decay #f) #t)
+                                     (> momentum 0.0) (and (alist-value rule 'nesterov #f) #t)
+                                     (and max-grad-norm #t) (and ema-decay #t)
+                                     (map (lambda (l) (list (car l) (tensor-dtype (cdr l))
+                                                            (leaf-factor learning-rate-scales (car l))
+                                                            state-names))
+                                          trained)))
+             (update-fn (make-update-function form name))
+             (step (alist-value rule 'step 0))
+             (ema-d (and ema-decay (exact->inexact ema-decay)))
+             (arrays #f)           ; ((flat-name . device array) ...), every leaf
+             (states #f)           ; ((flat-name (state-name . device array) ...) ...)
+             (emas '()))           ; ((flat-name . device array) ...)
+
+        (define (put-leaves!)
+          (set! arrays (map (lambda (l) (cons (car l) (device-put (tensor-array (cdr l)) device
+                                                                  label: (symbol->string (car l)))))
+                            leaves)))
+
+        (define (put-states!)
+          (let ((buffers (optimizer-buffers optimizer)))
+            (set! states
+                  (map (lambda (l pos)
+                         (let ((bufs (list-ref buffers pos)) (t (cdr l)))
+                           (cons (car l)
+                                 (map (lambda (s)
+                                        (let ((v (alist-value bufs s #f)))
+                                          (unless v
+                                            (error 'make-device-train-state
+                                                   (sprintf "the optimizer has no buffer ~a for ~a" s (car l))))
+                                          (cons s (device-put (make-morphism v (tensor-shape t) (tensor-dtype t))
+                                                              device
+                                                              label: (sprintf "~a of ~a" s (car l))))))
+                                      state-names))))
+                       trained positions))))
+
+        (define (put-emas! init)
+          (set! emas
+                (if ema-d
+                    (map (lambda (l)
+                           (let ((given (assq (car l) init)))
+                             (cons (car l)
+                                   (if given
+                                       (device-put (host-array 'make-device-train-state (car l) (cdr given)) device
+                                                   label: (sprintf "EMA of ~a" (car l)))
+                                       (device-copy (cdr (assq (car l) arrays))
+                                                    label: (sprintf "EMA of ~a" (car l)))))))
+                         trained)
+                    '())))
+
+        (define (hyper-array lr ema-now)
+          (let ((b1 (exact->inexact (alist-value rule 'beta1 0.0)))
+                (b2 (exact->inexact (alist-value rule 'beta2 0.0))))
+            (make-morphism
+             (f64vector (exact->inexact lr)
+                        (if (eq? kind 'adam) (- 1.0 (expt b1 step)) 0.0)
+                        (if (eq? kind 'adam) (- 1.0 (expt b2 step)) 0.0)
+                        (if max-grad-norm (exact->inexact max-grad-norm) 0.0)
+                        (or ema-now 0.0)
+                        (case kind
+                          ((adam) b1)
+                          ((sgd) momentum)
+                          ((rmsprop) (exact->inexact (alist-value rule 'alpha 0.0))))
+                        (case kind
+                          ((adam) b2)
+                          ((rmsprop) momentum)
+                          (else 0.0))
+                        (exact->inexact (alist-value rule 'epsilon 0.0))
+                        decay)
+             '(9) 'f64)))
+
+        (define (free-all! entries)
+          (for-each (lambda (e) (when (device-array-live? (cdr e)) (device-array-free! (cdr e)))) entries))
+
+        (define (update! grads learning-rate ema-decay)
+          (let ((missing (filter (lambda (l) (not (assq (car l) grads))) trained)))
+            (when (pair? missing)
+              (error 'device-train-update!
+                     (sprintf "no gradient for ~a" (string-intersperse (map (lambda (l) (symbol->string (car l))) missing) ", ")))))
+          (when (and ema-decay (not ema-d))
+            (error 'device-train-update!
+                   "ema-decay: was given, but this training state keeps no EMA (make it with ema-decay:)"))
+          (when learning-rate (set-learning-rate! optimizer learning-rate))
+          (set! step (+ step 1))
+          (let* ((bindings
+                  (cons (cons 'hyper (hyper-array (get-learning-rate optimizer)
+                                                  (if ema-decay (exact->inexact ema-decay) ema-d)))
+                        (append-map
+                         (lambda (l)
+                           (let ((n (car l)))
+                             (append (list (cons (prefixed "p" n) (cdr (assq n arrays)))
+                                           (cons (prefixed "g" n) (cdr (assq n grads))))
+                                     (map (lambda (s) (cons (prefixed (symbol->string (car s)) n) (cdr s)))
+                                          (cdr (assq n states)))
+                                     (if ema-d (list (cons (prefixed "ema" n) (cdr (assq n emas)))) '()))))
+                         trained))))
+            ;; On a device other than the host, every element-wise step of
+            ;; the update fuses into the next one, whatever host backends
+            ;; are registered (fusion does not change results).  On the host
+            ;; the usual policy applies: a fused step that no backend runs
+            ;; natively would be slower there.  The policy takes effect when
+            ;; the first call compiles the function.
+            (let-values (((outs no-grads completion)
+                          (let ((call (lambda () (ssa-function-call/async update-fn bindings fetch: '(grad-norm)))))
+                            (if (host-device? device)
+                                (call)
+                                (parameterize ((segop-fusion 'all)) (call))))))
+              (let ((out (lambda (prefix n) (cdr (assq (prefixed prefix n) outs)))))
+                (set! arrays (map (lambda (a) (if (assq (car a) trained) (cons (car a) (out "p" (car a))) a))
+                                  arrays))
+                (set! states (map (lambda (e)
+                                    (cons (car e) (map (lambda (s) (cons (car s) (out (symbol->string (car s)) (car e))))
+                                                       (cdr e))))
+                                  states))
+                (when ema-d
+                  (set! emas (map (lambda (e) (cons (car e) (out "ema" (car e)))) emas)))
+                (cdr (assq 'grad-norm outs))))))
+
+        (define (sync! params? optimizer?)
+          (when params?
+            (for-each (lambda (l) (device-get (cdr (assq (car l) arrays)) into: (tensor-data (cdr l)))) leaves))
+          (when optimizer?
+            (let ((buffers (optimizer-buffers optimizer)))
+              (for-each (lambda (l pos)
+                          (for-each (lambda (s)
+                                      (device-get (cdr s) into: (alist-value (list-ref buffers pos) (car s) #f)))
+                                    (cdr (assq (car l) states))))
+                        trained positions)
+              (load-optimizer-state! optimizer
+                                     `((step . ,step) (learning-rate . ,(get-learning-rate optimizer)))
+                                     buffers))))
+
+        (put-leaves!)
+        (put-states!)
+        (put-emas! ema-init)
+
+        (object
+         ((device-train-state? self) #t)
+         ((%device-train-update! self grads learning-rate ema-decay)
+          (update! grads learning-rate ema-decay))
+         ((device-train-arrays self) arrays)
+         ((device-train-ema-arrays self) emas)
+         ((device-train-trained-names self) (map car trained))
+         ((device-train-step-count self) step)
+         ((device-train-device self) device)
+         ((device-train-update-function self) update-fn)
+         ((%device-train-sync! self params? optimizer?) (sync! params? optimizer?))
+         ((device-train-ema-get self)
+          (map (lambda (e) (cons (car e) (device-get (cdr e)))) emas))
+         ((%device-train-load! self ema)
+          (let ((old (append arrays (append-map cdr states) emas)))
+                     (for-each (lambda (e) (when (device-array-live? (cdr e)) (block-until-ready! (cdr e)))) old)
+                     (let ((old-emas emas))
+                       (put-leaves!)
+                       (put-states!)
+                       (set! step (alist-value (optimizer-update-rule optimizer) 'step 0))
+                       (if ema
+                           (put-emas! ema)
+                           (set! emas old-emas))
+                       (free-all! (filter (lambda (e) (not (memq (cdr e) (map cdr emas)))) old)))))))))
+
+  ;;; ================================================================
+  ;;; A training loop for one compiled function
+  ;;; ================================================================
+
+  (define-predicate am-device-trainer?)
+  (define-operation (%am-device-trainer-step! tr batch fetch keep learning-rate))
+  (define-operation (am-device-trainer-state tr))
+  (define-operation (am-device-trainer-sync! tr))
+
+  (define (am-device-trainer-step! tr batch #!key (fetch '()) (keep '()) (learning-rate #f))
+    (%am-device-trainer-step! tr batch fetch keep learning-rate))
+
+  (define (make-am-device-trainer f params optimizer device
+                                  #!key (max-grad-norm #f) (ema-decay #f) (learning-rate-scales '()))
+    "A trainer of the compiled function F (make-am-function, with a scalar
+     output and the parameters in its wrt) on DEVICE, with the parameters
+     PARAMS (an association list from argument names to tensors or
+     variable trees) kept in a training state there (see
+     make-device-train-state for OPTIMIZER and the keys).
+
+     (am-device-trainer-step! tr batch #!key fetch keep learning-rate)
+     calls F on the state's parameters and BATCH, an association list from
+     the other argument names to tensors, host arrays or device arrays,
+     then queues the update with the gradients, and returns two values:
+     an association list holding the scalar output and the outputs in
+     FETCH as array futures and the outputs in KEEP as device arrays, and
+     the gradients' global norm as an array future.  The step does not
+     wait for the device; the other outputs and the gradients give their
+     memory back for the next step.
+
+     (am-device-trainer-state tr) is the training state;
+     (am-device-trainer-sync! tr) copies the parameters and the optimizer
+     state to the host (device-train-sync!)."
+    (unless (am-function? f) (error 'make-am-device-trainer "not a compiled function (make-am-function)" f))
+    (let ((loss (am-function-scalar-output f)))
+      (unless loss
+        (error 'make-am-device-trainer "the function names no scalar output (scalar-output:) to minimize"))
+      (let ((st (make-device-train-state device params optimizer max-grad-norm: max-grad-norm
+                                         ema-decay: ema-decay learning-rate-scales: learning-rate-scales))
+            (placed #f))
+        (object
+         ((am-device-trainer? self) #t)
+         ((am-device-trainer-state self) st)
+         ((am-device-trainer-sync! self) (device-train-sync! st))
+         ((%am-device-trainer-step! self batch fetch keep learning-rate)
+             (for-each (lambda (b)
+                         (when (assq (car b) params)
+                           (error 'am-device-trainer-step! (sprintf "the batch binds the parameter ~a" (car b)))))
+                       batch)
+             (let* ((first? (not placed))
+                    (_ (unless placed
+                         (set! placed (am-function-place f (append params batch) device
+                                                         arrays: (device-train-arrays st)))))
+                    (fetched (cons loss (delete loss fetch))))
+               (let-values (((outs grads completion)
+                             (am-function-call/async f placed fetch: fetched
+                                                     replace: (append (device-train-arrays st)
+                                                                      (if first? '() batch)))))
+                 (let ((norm (device-train-update! st grads learning-rate: learning-rate)))
+                   (for-each (lambda (g) (device-array-free! (cdr g))) grads)
+                   (for-each (lambda (o)
+                               (unless (or (memq (car o) fetched) (memq (car o) keep))
+                                 (when (device-array? (cdr o)) (device-array-free! (cdr o)))))
+                             outs)
+                   (values (filter (lambda (o) (or (memq (car o) fetched) (memq (car o) keep))) outs)
+                           norm)))))))))
+
+) ;; end module nanograd-device-train
