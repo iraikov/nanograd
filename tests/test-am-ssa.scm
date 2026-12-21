@@ -28,6 +28,8 @@
 (import nanograd-layer)
 (import nanograd-optimizer)
 (import nanograd-array-morphisms)
+(import (only array-morphisms-function make-ssa-function ssa-function-call ssa-function-stats
+              ssa-function-plan-summary dry-trace))
 
 
 ;;;; ============================================================
@@ -422,5 +424,67 @@
         (test-assert "replay sees weights changed in place" (close? (ssa x2) (plain x2)))))
     (test-error "an input of another shape is rejected"
       (am-forward/ssa ctx model (lt (make-list (* 2 2 6 6) 0.5) '(2 2 6 6))))))
+
+
+;;;; ============================================================
+;;;; Dry trace of a CNN training step
+;;;; ============================================================
+
+(test-group "a dry trace of a CNN training step gives the computing trace's plan"
+  ;; One function traces computing, the other dry (then replays): their
+  ;; replay plans and buffer pools must be the same, and so must the
+  ;; values of their replays.
+  (define (lt data shape)
+    (get-or-make-lazy (am:make-var (morph-from-list data (list->vector shape) 'f64) #f)))
+  (define (values-of m)
+    (cases array-morphism m
+      (concrete-array (data shape strides offset dtype alloc-id batch-axis)
+        (f64vector->list data))
+      (else (error "not concrete" m))))
+  (let* ((model (make-am-sequential
+                 (list (make-am-conv2d-layer 2 3 3 stride: 2 padding: 1
+                                             activation: (make-relu) dtype: 'f64)
+                       (make-am-conv2d-layer 3 4 3 stride: 1 padding: 1
+                                             activation: (make-relu) dtype: 'f64)
+                       (make-am-flatten name: "F")
+                       (make-am-dense-layer (* 4 3 3) 3 activation: (make-identity) dtype: 'f64))))
+         (x (lt (map (lambda (i) (- (* 0.37 (modulo (* i 13) 17)) 3.0)) (iota (* 2 2 6 6)))
+                '(2 2 6 6)))
+         (tgt (lt (map (lambda (i) (* 0.1 i)) (iota 6)) '(2 3)))
+         (params (am-parameters model))
+         (p-names (map (lambda (i) (string->symbol (sprintf "param-~a" i))) (iota (length params))))
+         (bindings (append `((input . ,(am:var-value (lazy-tensor-morph-variable x)))
+                             (target . ,(am:var-value (lazy-tensor-morph-variable tgt))))
+                           (map (lambda (n p) (cons n (am:var-value (lazy-tensor-morph-variable p))))
+                                p-names params)))
+         (make (lambda ()
+                 (make-ssa-function
+                  (lambda (args)
+                    (let* ((xi (get-or-make-lazy (cdr (assq 'input args))))
+                           (ti (get-or-make-lazy (cdr (assq 'target args)))))
+                      `((loss . ,(lazy-tensor-morph-variable (am-mse-loss (forward model xi) ti))))))
+                  wrt: p-names scalar-output: 'loss trace-with-arguments?: #t)))
+         (run (lambda (f)
+                (let-values (((outs grads) (ssa-function-call f bindings copy?: #t)))
+                  (map (lambda (p) (values-of (cdr p))) (append outs grads))))))
+    (for-each
+     (lambda (fusion)
+       (parameterize ((segop-fusion fusion))
+         (let* ((fc (make)) (fd (make))
+                (c1 (parameterize ((dry-trace #f)) (run fc)))
+                (c2 (parameterize ((dry-trace #f)) (run fc)))
+                (d1 (parameterize ((dry-trace 'always)) (run fd)))
+                (d2 (parameterize ((dry-trace 'always)) (run fd)))
+                (sc (ssa-function-plan-summary fc))
+                (sd (ssa-function-plan-summary fd)))
+           (test (sprintf "fusion ~a: the second function traced dry" fusion)
+                 'dry (cdr (assq 'trace (car (ssa-function-stats fd)))))
+           (test-assert (sprintf "fusion ~a: same replay plan, output specs and buffer pool" fusion)
+             (equal? sc sd))
+           (test-assert (sprintf "fusion ~a: the replays give the same loss and gradients" fusion)
+             (and (equal? d1 c2) (equal? d2 c2)))
+           (test-assert (sprintf "fusion ~a: the computing trace is close to them" fusion)
+             (every (lambda (a b) (every (lambda (u v) (< (abs (- u v)) 1e-9)) a b)) c1 c2)))))
+     '(#t all))))
 
 (test-exit)

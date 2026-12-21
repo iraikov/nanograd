@@ -74,6 +74,8 @@
    am-binding-leaves
    am-function-specializations
    am-function-stats
+   am-function-plan-summary
+   am-function-prepare!
    am-function-forget!
    am-function->op
    am-reset-context!
@@ -2092,6 +2094,25 @@
   (define (am-function-stats f)
     "Statistics of the specializations of F (see ssa-function-stats)."
     (ssa-function-stats (am-function-core f)))
+
+  (define (am-function-prepare! f bindings)
+    "Compiles and traces the specialization of F for BINDINGS (as for
+     am-function-call) without running the call; see
+     ssa-function-prepare!.  Returns the specialization's statistics."
+    (let* ((wrt-root? (am-function-wrt-root? f))
+           (layout (map binding-layout bindings))
+           (grad-names (append-map (lambda (b) (binding-grad-names wrt-root? b)) bindings))
+           (flat (append-map (lambda (b)
+                               (map (lambda (l) (cons (car l) (tensor->morphism (cdr l))))
+                                    (binding-leaves b)))
+                             bindings)))
+      (call-with-layout f layout grad-names
+                        (lambda () (ssa-function-prepare! (am-function-core f) flat)))))
+
+  (define (am-function-plan-summary f)
+    "A description of the replay plan and buffer pool of F's most recently
+     used specialization (see ssa-function-plan-summary)."
+    (ssa-function-plan-summary (am-function-core f)))
 
   (define (am-function-forget! f)
     "Drops all specializations of F."
