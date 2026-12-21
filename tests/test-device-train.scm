@@ -493,6 +493,50 @@
                       (cons norm norms) (cons hn host-norms)))))))))
 
 ;;;; ============================================================
+;;;; A function traced on its arguments
+;;;; ============================================================
+
+(test-group "a device trainer of a function traced on its arguments"
+  (let* ((f (make-am-function net-build wrt: '(vars) scalar-output: 'loss trace-with-arguments?: #t))
+         (g (make-am-function net-build wrt: '(vars) scalar-output: 'loss))
+         (dvars (layer-init net-spec rng: (make-rng 6)))
+         (hvars (layer-init net-spec rng: (make-rng 6)))
+         (dopt (make-adamw (tree-leaves (vars-params dvars)) learning-rate: 0.02 weight-decay: 0.1))
+         (hopt (make-adamw (tree-leaves (vars-params hvars)) learning-rate: 0.02 weight-decay: 0.1))
+         (tr (make-am-device-trainer f `((vars . ,dvars)) dopt (host-device)))
+         (batch (lambda (rows k) `((x . ,(input-tensor rows 3 (* 0.2 k))) (target . ,(input-tensor rows 2 (* -0.1 k))))))
+         (batches (map batch '(4 4 2 4 2) (iota 5))))
+    (test "am-function-trace-with-arguments? tells the two functions apart" '(#t #f)
+          (list (am-function-trace-with-arguments? f) (am-function-trace-with-arguments? g)))
+    (let ((placed (am-function-place f (cons `(vars . ,hvars) (car batches)) (host-device))))
+      (test "am-function-specialized? is false before the first call" #f (am-function-specialized? f placed))
+      (am-function-call/async f placed)
+      (test "and true after it" #t (am-function-specialized? f placed))
+      (test "a replaced batch of other shapes has no specialization yet" #f
+            (am-function-specialized? f placed replace: (list (cons 'x (input-tensor 2 3 0.0))
+                                                               (cons 'target (input-tensor 2 2 0.0)))))
+      (test-assert "bindings placed for another function are refused by name"
+        (error-message-contains? (lambda () (am-function-specialized? g placed))
+                                 "the bindings were not placed for this compiled function")))
+    (am-function-forget! f)
+    (let loop ((bs batches) (dev-losses '()) (host-losses '()))
+      (if (null? bs)
+          (begin
+            (am-device-trainer-sync! tr)
+            (test-assert "losses agree with the host loop within 1e-12, through two batch sizes"
+              (close? (map (lambda (l) (car (morph->list-flat (future-value l)))) (reverse dev-losses))
+                      (reverse host-losses) 1e-12))
+            (test-assert "parameters after sync agree with the host loop within 1e-12"
+              (every (lambda (d h) (close? (vec->list (tensor-data d)) (vec->list (tensor-data h)) 1e-12))
+                     (tree-leaves (vars-params dvars)) (tree-leaves (vars-params hvars))))
+            (test "a specialization per batch size" 2 (length (am-function-specializations f))))
+          (let-values (((outs norm) (am-device-trainer-step! tr (car bs))))
+            (let-values (((houts hgrads) (am-function-call g (cons `(vars . ,hvars) (car bs)) install-grads?: #t copy?: #t)))
+              (step! hopt)
+              (loop (cdr bs) (cons (cdr (assq 'loss outs)) dev-losses)
+                    (cons (car (vec->list (tensor-data (cdr (assq 'loss houts))))) host-losses))))))))
+
+;;;; ============================================================
 ;;;; Row gather
 ;;;; ============================================================
 

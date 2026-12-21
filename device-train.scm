@@ -98,7 +98,8 @@
           nanograd-autograd
           nanograd-optimizer
           (only nanograd-array-morphisms am-binding-leaves am-function? am-function-place
-                am-function-call/async am-function-scalar-output))
+                am-function-call/async am-function-scalar-output
+                am-function-trace-with-arguments? am-function-specialized?))
 
   ;;; ================================================================
   ;;; Helpers
@@ -575,7 +576,11 @@
      FETCH as array futures and the outputs in KEEP as device arrays, and
      the gradients' global norm as an array future.  The step does not
      wait for the device; the other outputs and the gradients give their
-     memory back for the next step.
+     memory back for the next step.  When F is traced on its arguments
+     (trace-with-arguments?), the first step with new argument shapes
+     copies the parameters to their host tensors and traces on those and
+     on BATCH, which must then hold host values; the later steps run on
+     the device arrays.
 
      (am-device-trainer-state tr) is the training state;
      (am-device-trainer-sync! tr) copies the parameters and the optimizer
@@ -600,11 +605,19 @@
                     (_ (unless placed
                          (set! placed (am-function-place f (append params batch) device
                                                          arrays: (device-train-arrays st)))))
-                    (fetched (cons loss (delete loss fetch))))
+                    (fetched (cons loss (delete loss fetch)))
+                    (replace (append (device-train-arrays st) (if first? '() batch)))
+                    ;; A function traced on its arguments traces each new
+                    ;; argument shape on host arrays holding the current
+                    ;; parameters.
+                    (replace (if (and (am-function-trace-with-arguments? f)
+                                      (not (am-function-specialized? f placed replace: replace)))
+                                 (begin
+                                   (device-train-sync! st optimizer: #f)
+                                   (append (append-map am-binding-leaves params) batch))
+                                 replace)))
                (let-values (((outs grads completion)
-                             (am-function-call/async f placed fetch: fetched
-                                                     replace: (append (device-train-arrays st)
-                                                                      (if first? '() batch)))))
+                             (am-function-call/async f placed fetch: fetched replace: replace)))
                  (let ((norm (device-train-update! st grads learning-rate: learning-rate)))
                    (for-each (lambda (g) (device-array-free! (cdr g))) grads)
                    (for-each (lambda (o)

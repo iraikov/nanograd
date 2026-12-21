@@ -71,6 +71,8 @@
    am-function-placed-arrays
    am-function-call/async
    am-function-scalar-output
+   am-function-trace-with-arguments?
+   am-function-specialized?
    am-binding-leaves
    am-function-specializations
    am-function-stats
@@ -2006,14 +2008,35 @@
                            (error 'am-function-call/async
                                   (sprintf "replace: ~a is not an argument or a tree leaf of the placed bindings" (car r)))))))
                 replace)
-      (let ((flat (map (lambda (a)
-                         (let ((r (assq (car a) replace)))
-                           (if r (cons (car a) (replacement-value (car r) (cdr r))) a)))
-                       (am-function-placed-arrays placed))))
-        (call-with-layout
-         f layout (placed-grad-names placed)
-         (lambda ()
-           (ssa-function-call/async (am-function-core f) flat fetch: fetch))))))
+      (call-with-layout
+       f layout (placed-grad-names placed)
+       (lambda ()
+         (ssa-function-call/async (am-function-core f) (placed-flat placed replace) fetch: fetch)))))
+
+  (define (placed-flat placed replace)
+    ;; The flat bindings of PLACED with the values of REPLACE.
+    (map (lambda (a)
+           (let ((r (assq (car a) replace)))
+             (if r (cons (car a) (replacement-value (car r) (cdr r))) a)))
+         (am-function-placed-arrays placed)))
+
+  (define (am-function-trace-with-arguments? f)
+    "Whether the compiled function F is traced on its arguments
+     (make-am-function's trace-with-arguments?)."
+    (and (cadr (am-function-options f)) #t))
+
+  (define (am-function-specialized? f placed #!key (replace '()))
+    "Whether the compiled function F has a specialization for the shapes
+     and dtypes of PLACED, bindings placed by am-function-place, with the
+     values of REPLACE (as for am-function-call/async), so that a call on
+     them would not trace.  The call that traces a function traced on its
+     arguments must bind host arrays."
+    (unless (and (am-function-placed? placed) (eq? f (placed-function placed)))
+      (error 'am-function-specialized? "the bindings were not placed for this compiled function by am-function-place"))
+    (call-with-layout
+     f (placed-layout placed) (placed-grad-names placed)
+     (lambda ()
+       (and (ssa-function-specialization (am-function-core f) (placed-flat placed replace)) #t))))
 
   (define (am-function->op f)
     "A procedure over strict tensors that computes F and records the
