@@ -57,6 +57,10 @@
 ;;; A device trainer (make-am-device-trainer) runs the whole step of a
 ;;; compiled function (make-am-function): the call on the state's
 ;;; parameters, then the update, without waiting for the device.
+;;;
+;;; A row gather (make-device-row-gather) selects rows of device arrays
+;;; on their device, for loops whose batch shrinks, such as the problems
+;;; still active in a batch of a recursive model.
 
 (module nanograd-device-train
 
@@ -69,7 +73,10 @@
 
    ;; a training loop for one compiled function
    make-am-device-trainer am-device-trainer? am-device-trainer-step!
-   am-device-trainer-state am-device-trainer-sync!)
+   am-device-trainer-state am-device-trainer-sync!
+
+   ;; rows of device arrays
+   make-device-row-gather)
 
   (import scheme
           (chicken base)
@@ -82,7 +89,7 @@
           (only array-morphisms-basic-ops morph+ morph- morph* morph/ morph-sqrt morph-cast
                 morph-where morph> morph-reduce)
           (only array-morphisms-structural-ops morph-slice morph-reshape)
-          (only array-morphisms-grad var-value)
+          (only array-morphisms-grad var-value var-gather)
           (only array-morphisms-function make-ssa-function ssa-function-call/async)
           (only array-morphisms-ssa segop-fusion)
           (only array-morphisms-device-array device? host-device? device-label device-put device-copy device-get
@@ -606,5 +613,54 @@
                              outs)
                    (values (filter (lambda (o) (or (memq (car o) fetched) (memq (car o) keep))) outs)
                            norm)))))))))
+
+;;; ================================================================
+  ;;; Rows of device arrays
+  ;;; ================================================================
+
+  (define (make-device-row-gather names #!key (name 'row-gather))
+    "A procedure that selects rows of device arrays on their device.
+
+     NAMES lists the names of the arrays, symbols.  The procedure takes
+     an association list from each of NAMES to a device array, all with
+     the same number of rows (extent of the first axis), and a non-empty
+     list of row positions; it returns an association list from NAMES to
+     new device arrays whose row k is row (list-ref rows k) of the given
+     array.  A position may appear more than once.  The given arrays stay
+     live, and the call does not wait for the device.  The selection runs
+     as one compiled function, NAME in messages, with one specialization
+     for each combination of shapes."
+    (unless (and (list? names) (pair? names) (every symbol? names))
+      (error 'make-device-row-gather "names must be a non-empty list of symbols" names))
+    (when (memq 'row-positions names)
+      (error 'make-device-row-gather "row-positions is the name of the positions argument; name the arrays otherwise"))
+    (let ((f (make-ssa-function
+              (lambda (args)
+                (let ((rows (cdr (assq 'row-positions args))))
+                  (map (lambda (n) (cons n (var-gather (cdr (assq n args)) rows))) names)))
+              name: name)))
+      (lambda (arrays rows)
+        (for-each (lambda (n)
+                    (let ((a (assq n arrays)))
+                      (unless (and a (device-array? (cdr a)))
+                        (error name (sprintf "no device array for ~a" n)))))
+                  names)
+        (unless (and (list? rows) (pair? rows) (every (lambda (r) (and (integer? r) (exact? r))) rows))
+          (error name "the row positions must be a non-empty list of exact integers" rows))
+        (let ((count (car (device-array-shape (cdr (assq (car names) arrays))))))
+          (for-each (lambda (n)
+                      (let ((k (car (device-array-shape (cdr (assq n arrays))))))
+                        (unless (= k count)
+                          (error name (sprintf "~a has ~a rows, but ~a has ~a" n k (car names) count)))))
+                    names)
+          (for-each (lambda (r)
+                      (unless (< -1 r count)
+                        (error name (sprintf "row position ~a is outside the ~a rows" r count))))
+                    rows))
+        (let-values (((outs grads completion)
+                      (ssa-function-call/async
+                       f (cons (cons 'row-positions (make-morphism (list->s32vector rows) (list (length rows)) 's32))
+                               (map (lambda (n) (assq n arrays)) names)))))
+          (map (lambda (n) (assq n outs)) names)))))
 
 ) ;; end module nanograd-device-train

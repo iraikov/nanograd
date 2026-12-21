@@ -63,6 +63,10 @@
     (thunk)
     #f))
 
+(define (error-message-contains? thunk text)
+  (let ((m (error-message thunk)))
+    (and (string? m) (substring-index text m) #t)))
+
 ;; Variables with two parameters of dtype dt, named a (3 x 4) and b (5).
 (define (two-params dt)
   (make-vars (list (cons 'a (param dt '(3 4) 0.3)) (cons 'b (param dt '(5) 1.1))) '()))
@@ -487,5 +491,32 @@
                 (loop (cdr bs) (cons (cdr (assq 'loss outs)) dev-losses)
                       (cons (car (vec->list (tensor-data (cdr (assq 'loss houts))))) host-losses)
                       (cons norm norms) (cons hn host-norms)))))))))
+
+;;;; ============================================================
+;;;; Row gather
+;;;; ============================================================
+
+(test-group "a row gather selects rows of device arrays on their device"
+  (let* ((gather (make-device-row-gather '(a b)))
+         (a-host (make-morphism (list->f64vector (map exact->inexact (iota 24))) '(4 3 2) 'f64))
+         (b-host (make-morphism (list->f32vector (map (lambda (i) (* 0.5 i)) (iota 4))) '(4) 'f32))
+         (a (device-put a-host (host-device)))
+         (b (device-put b-host (host-device)))
+         (out (gather `((a . ,a) (b . ,b)) '(2 0 0)))
+         (row (lambda (k) (map exact->inexact (iota 6 (* 6 k))))))
+    (test "the rows of a, in the order asked, with repeats"
+          (append (row 2) (row 0) (row 0))
+          (morph->list-flat (device-get (cdr (assq 'a out)))))
+    (test "the shape of a's selection" '(3 3 2) (vector->list (morph-shape (device-get (cdr (assq 'a out))))))
+    (test "the rows of b, of dtype f32" '(1.0 0.0 0.0) (morph->list-flat (device-get (cdr (assq 'b out)))))
+    (test-assert "the given arrays stay live" (and (device-array-live? a) (device-array-live? b)))
+    (test-assert "a position outside the rows is an error naming it"
+      (error-message-contains? (lambda () (gather `((a . ,a) (b . ,b)) '(0 4))) "row position 4"))
+    (test-assert "arrays of different row counts are an error"
+      (let ((short (device-put (make-morphism (f32vector 1.0 2.0) '(2) 'f32) (host-device))))
+        (error-message-contains? (lambda () (gather `((a . ,a) (b . ,short)) '(0)))
+                                 "b has 2 rows")))
+    (test-assert "a missing array is an error naming it"
+      (error-message-contains? (lambda () (gather `((a . ,a)) '(0))) "no device array for b"))))
 
 (test-exit)

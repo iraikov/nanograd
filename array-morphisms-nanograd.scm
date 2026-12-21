@@ -78,6 +78,9 @@
    am-function-prepare!
    am-function-forget!
    am-function->op
+
+   ;; Host arrays as vectors
+   morphism->srfi4
    am-reset-context!
 
    ;; Buffer utilities
