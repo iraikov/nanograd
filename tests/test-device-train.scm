@@ -23,6 +23,7 @@
 (import nanograd-array-morphisms)
 (import nanograd-device-train)
 (import (only array-morphisms-function ssa-function-stats))
+(import (only array-morphisms-context make-morphism-context))
 (import (only (chicken condition) handle-exceptions get-condition-property condition?))
 (import (only (chicken string) substring-index))
 (import array-morphisms-core)
@@ -481,7 +482,10 @@
             (test-assert "parameters after sync agree with the host loop within 1e-12"
               (every (lambda (d h) (close? (vec->list (tensor-data d)) (vec->list (tensor-data h)) 1e-12))
                      (tree-leaves (vars-params dvars)) (tree-leaves (vars-params hvars))))
-            (test "one specialization of the step" 1 (length (am-function-specializations f))))
+            (test "one specialization of the step function" 1
+                  (length (am-function-specializations (am-device-trainer-step-function tr))))
+            (test-assert "the step function is not the function given"
+              (not (eq? f (am-device-trainer-step-function tr)))))
           (let-values (((outs norm) (am-device-trainer-step! tr (car bs))))
             (test-assert "the step returns the loss as a future and nothing else"
               (and (= 1 (length outs)) (array-future? (cdr (assq 'loss outs)))))
@@ -529,12 +533,89 @@
             (test-assert "parameters after sync agree with the host loop within 1e-12"
               (every (lambda (d h) (close? (vec->list (tensor-data d)) (vec->list (tensor-data h)) 1e-12))
                      (tree-leaves (vars-params dvars)) (tree-leaves (vars-params hvars))))
-            (test "a specialization per batch size" 2 (length (am-function-specializations f))))
+            (test "a specialization per batch size" 2
+                  (length (am-function-specializations (am-device-trainer-step-function tr)))))
           (let-values (((outs norm) (am-device-trainer-step! tr (car bs))))
             (let-values (((houts hgrads) (am-function-call g (cons `(vars . ,hvars) (car bs)) install-grads?: #t copy?: #t)))
               (step! hopt)
               (loop (cdr bs) (cons (cdr (assq 'loss outs)) dev-losses)
                     (cons (car (vec->list (tensor-data (cdr (assq 'loss houts))))) host-losses))))))))
+
+;;;; ============================================================
+;;;; The update inside the step
+;;;; ============================================================
+
+;; Trains a fresh copy of the network for the batches with the update
+;; inside the step (fused #t) or as a separate call, and returns the
+;; losses, the norms, the parameters, the EMA and the optimizer buffers,
+;; all as lists of numbers.
+(define (train-run make-opt fused #!key (max-grad-norm #f) (ema-decay #f) (scales '()) (trace? #f))
+  (let* ((f (make-am-function net-build wrt: '(vars) scalar-output: 'loss trace-with-arguments?: trace?))
+         (vars (layer-init net-spec rng: (make-rng 7)))
+         (opt (make-opt (tree-leaves (vars-params vars))))
+         (tr (make-am-device-trainer f `((vars . ,vars)) opt (host-device) fused-update: fused
+                                     max-grad-norm: max-grad-norm ema-decay: ema-decay
+                                     learning-rate-scales: scales))
+         (rows '(4 4 2 4))
+         (results (map (lambda (r k)
+                         (let-values (((outs norm)
+                                       (am-device-trainer-step!
+                                        tr `((x . ,(input-tensor r 3 (* 0.2 k))) (target . ,(input-tensor r 2 (* -0.1 k))))
+                                        learning-rate: (* 0.01 (+ k 1)))))
+                           (cons (cdr (assq 'loss outs)) norm)))
+                       rows (iota (length rows))))
+         (st (am-device-trainer-state tr)))
+    (list (map (lambda (r) (morph->list-flat (future-value (car r)))) results)
+          (map (lambda (r) (morph->list-flat (future-value (cdr r)))) results)
+          (map (lambda (a) (host-values (cdr a))) (device-train-arrays st))
+          (map (lambda (e) (morph->list-flat (cdr e))) (device-train-ema-get st))
+          (begin (am-device-trainer-sync! tr)
+                 (map (lambda (b) (map (lambda (e) (vec->list (cdr e))) b)) (optimizer-buffers opt))))))
+
+(test-group "the update inside the step gives the separate update's results, bit for bit"
+  (for-each
+   (lambda (c)
+     (let ((name (car c)) (make-opt (cadr c)) (keys (cddr c)))
+       (test (sprintf "~a: losses, norms, parameters, EMA and state" name)
+             (apply train-run make-opt #f keys)
+             (apply train-run make-opt #t keys))))
+   (list (list "AdamW, clipping, EMA, scales"
+               (lambda (ps) (make-adamw ps learning-rate: 0.02 weight-decay: 0.1))
+               max-grad-norm: 0.5 ema-decay: 0.9 scales: '(("l1/" 0.5)))
+         (list "Adam with decay" (lambda (ps) (make-adam ps learning-rate: 0.02 weight-decay: 0.01)))
+         (list "SGD, Nesterov, decay"
+               (lambda (ps) (make-sgd ps learning-rate: 0.05 momentum: 0.9 nesterov: #t weight-decay: 0.01))
+               max-grad-norm: 0.3)
+         (list "RMSprop with momentum"
+               (lambda (ps) (make-rmsprop ps learning-rate: 0.01 momentum: 0.5)))
+         (list "AdamW, traced on its arguments"
+               (lambda (ps) (make-adamw ps learning-rate: 0.02 weight-decay: 0.1))
+               ema-decay: 0.9 trace?: #t))))
+
+(test-group "a step function placed by the training state"
+  (let* ((f (make-am-function net-build wrt: '(vars) scalar-output: 'loss name: 'net-step))
+         (vars (layer-init net-spec rng: (make-rng 8)))
+         (opt (make-adam (tree-leaves (vars-params vars)) learning-rate: 0.01))
+         (st (make-device-train-state (host-device) `((vars . ,vars)) opt ema-decay: 0.9))
+         (batch `((x . ,(input-tensor 4 3 0.1)) (target . ,(input-tensor 4 2 -0.2))))
+         (placed (device-train-place st f (cons `(vars . ,vars) batch)))
+         (old (cdr (car (device-train-arrays st)))))
+    (let-values (((outs norm completion) (device-train-step/async! st placed fetch: '(loss))))
+      (test "the outputs are the function's own" '(loss y) (map car outs))
+      (test-assert "the norm is a future" (array-future? norm))
+      (test-assert "the parameters' old device arrays were consumed" (not (device-array-live? old)))
+      (test "the step count advances" 1 (device-train-step-count st))
+      (test "the function given has no specialization of its own" 0 (length (am-function-specializations f)))
+      (test-assert "bindings placed for the function itself are refused"
+        (error-message-contains?
+         (lambda () (device-train-step/async! st (am-function-place f (cons `(vars . ,vars) batch) (host-device))))
+         "not placed by device-train-place")))
+    (test-assert "a function with a context of its own cannot take an update"
+      (error-message-contains?
+       (lambda () (am-function-with-update (make-am-function net-build wrt: '(vars) scalar-output: 'loss
+                                                             context: (make-morphism-context) name: 'own)
+                                           (lambda (args grads) '())))
+       "own runs in a context of its own"))))
 
 ;;;; ============================================================
 ;;;; Row gather

@@ -69,6 +69,8 @@
    am-function-place
    am-function-placed?
    am-function-placed-arrays
+   am-function-placed-function
+   am-function-with-update
    am-function-call/async
    am-function-scalar-output
    am-function-trace-with-arguments?
@@ -1662,14 +1664,15 @@
   ;; (root kind template leaf-names) with kind tensor or tree, and the
   ;; flat names to differentiate.
   (define-record-type am-function
-    (%make-am-function build options core wrt-root? layout grad-names)
+    (%make-am-function build options core wrt-root? layout grad-names keys)
     am-function?
     (build am-function-build)
-    (options am-function-options)        ; (max-specializations name)
+    (options am-function-options)        ; (max-specializations trace-with-arguments? name)
     (core am-function-core am-function-core-set!)
     (wrt-root? am-function-wrt-root?)
     (layout am-function-layout am-function-layout-set!)
-    (grad-names am-function-grad-names am-function-grad-names-set!))
+    (grad-names am-function-grad-names am-function-grad-names-set!)
+    (keys am-function-keys))             ; the keyword arguments it was made with, an alist
 
   (define (leaf-name root path)
     (string->symbol (string-append (symbol->string root) "/" (path->string path))))
@@ -1682,7 +1685,7 @@
   (define (make-am-function build #!key (wrt '()) (scalar-output #f) (cotangents '())
                             (max-specializations #f) (context #f)
                             (trace-with-arguments? #f) (name 'am-function) (donate '())
-                            (loss #f))
+                            (update #f) (update-arguments '()) (loss #f))
     "A compiled function over nanograd values (see make-ssa-function of
      array-morphisms-function).
 
@@ -1707,7 +1710,15 @@
      of a tensor binding.  Donation takes effect in calls on placed
      bindings (am-function-place and am-function-call/async); a call of
      am-function-call binds host arrays, which are not consumed, and
-     returns a donated output as a new strict tensor."
+     returns a donated output as a new strict tensor.
+
+     UPDATE and UPDATE-ARGUMENTS are as for make-ssa-function: UPDATE
+     receives association lists from flat names (root, or root/path for a
+     tree leaf) to morph-variables, of the arguments and of the gradients,
+     and returns more outputs, computed in the same call, which then
+     returns no gradients.  BUILD does not see the arguments named in
+     UPDATE-ARGUMENTS, each of which must be bound to a tensor, a host
+     array or a device array (see am-function-with-update)."
     (let* ((wrt-root? (cond ((procedure? wrt) wrt)
                             ((list? wrt) (lambda (r) (and (memq r wrt) #t)))
                             (else (error 'make-am-function "wrt must be a list or a predicate" wrt))))
@@ -1715,7 +1726,13 @@
                 (error 'make-am-function
                        (sprintf "there is no keyword loss:; name the scalar output whose gradients are wanted with scalar-output: '~a" loss))))
            (self (%make-am-function build (list max-specializations trace-with-arguments? name)
-                                    #f wrt-root? '() '()))
+                                    #f wrt-root? '() '()
+                                    `((wrt . ,wrt) (scalar-output . ,scalar-output)
+                                      (cotangents . ,cotangents)
+                                      (max-specializations . ,max-specializations)
+                                      (context . ,context)
+                                      (trace-with-arguments? . ,trace-with-arguments?)
+                                      (name . ,name) (donate . ,donate))))
            (core (make-ssa-function
                   (lambda (flat-args)
                     (let* ((lazy-of (lambda (n) (get-or-make-lazy (cdr (assq n flat-args)))))
@@ -1728,16 +1745,43 @@
                                                 (if (eq? kind 'tensor)
                                                     (lazy-of root)
                                                     (tree-replace-leaves template (map lazy-of names))))))
-                                      (am-function-layout self))))
+                                      (filter (lambda (entry) (not (memq (car entry) update-arguments)))
+                                              (am-function-layout self)))))
                       (map (lambda (o) (cons (car o) (as-morph-variable (cdr o))))
                            (build args))))
                   wrt: (lambda (n) (and (memq n (am-function-grad-names self)) #t))
                   scalar-output: scalar-output cotangents: cotangents
                   max-specializations: max-specializations context: context
                   trace-with-arguments?: trace-with-arguments? name: name
-                  donate: donate)))
+                  donate: donate update: update update-arguments: update-arguments)))
       (am-function-core-set! self core)
       self))
+
+  (define (am-function-with-update f update #!key (update-arguments '()) (donate '()) (name #f))
+    "A new compiled function that computes what the compiled function F
+     computes and, in the same call, the outputs of UPDATE from its
+     arguments and gradients (see make-am-function), such as an
+     optimizer's step.
+
+     F's build procedure and keyword arguments are kept; DONATE is added
+     to F's donations, and NAME, when given, replaces its name.  F itself
+     is not changed, and the two functions compile separately.  F must not
+     run in a context of its own (context:)."
+    (unless (am-function? f)
+      (error 'am-function-with-update "the first argument is not a compiled function made by make-am-function"))
+    (let* ((keys (am-function-keys f))
+           (key (lambda (k) (cdr (assq k keys)))))
+      (when (key 'context)
+        (error 'am-function-with-update
+               (sprintf "~a runs in a context of its own, which the new function cannot share" (key 'name))))
+      (make-am-function (am-function-build f)
+                        wrt: (key 'wrt) scalar-output: (key 'scalar-output)
+                        cotangents: (key 'cotangents)
+                        max-specializations: (key 'max-specializations)
+                        trace-with-arguments?: (key 'trace-with-arguments?)
+                        name: (or name (key 'name))
+                        donate: (append (key 'donate) donate)
+                        update: update update-arguments: update-arguments)))
 
   (define (morphism->tensor m copy?)
     ;; A strict tensor without gradient over the values of concrete array M.
@@ -2012,6 +2056,11 @@
        f layout (placed-grad-names placed)
        (lambda ()
          (ssa-function-call/async (am-function-core f) (placed-flat placed replace) fetch: fetch)))))
+
+  (define (am-function-placed-function placed)
+    "The compiled function for which PLACED, bindings made by
+     am-function-place, were placed."
+    (placed-function placed))
 
   (define (placed-flat placed replace)
     ;; The flat bindings of PLACED with the values of REPLACE.
