@@ -222,9 +222,13 @@
              (leaves (form-leaves form))
              (up (lambda (x dt) (if (eq? dt 'f64) x (morph-cast x 'f64))))
              (grads64 (map (lambda (l) (up (arg "g" (car l)) (cadr l))) leaves))
-             ;; 1. the global norm, accumulated leaf by leaf
-             (total (fold (lambda (g acc) (morph+ acc (morph-reduce 'sum (morph* g g))))
-                          (morph-reduce 'sum (morph* (car grads64) (car grads64)))
+             ;; 1. the global norm, accumulated leaf by leaf.  Each leaf's
+             ;; squares are summed as one flat vector, which lets the
+             ;; backend add them in any order (a device adds them in
+             ;; parallel) rather than one after another.
+             (sum-squares (lambda (g) (morph-reduce 'sum (morph-reshape (morph* g g) '(-1)))))
+             (total (fold (lambda (g acc) (morph+ acc (sum-squares g)))
+                          (sum-squares (car grads64))
                           (cdr grads64)))
              (norm (morph-reshape (morph-sqrt total) '(1)))
              ;; 2. the scale of the clipped gradients
