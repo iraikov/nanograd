@@ -164,7 +164,7 @@
          (rule (optimizer-update-rule opt))
          (names '(vars/params/a vars/params/b))
          (st (make-device-train-state (host-device) `((vars . ,vars)) opt
-                                      max-grad-norm: max-grad-norm ema-decay: ema-decay
+                                      max-grad-norm: max-grad-norm grad-norm: #t ema-decay: ema-decay
                                       learning-rate-scales: scales))
          (nstate (length (cdr (assq 'state rule)))))
     (let loop ((s 1)
@@ -547,14 +547,15 @@
 
 ;; Trains a fresh copy of the network for the batches with the update
 ;; inside the step (fused #t) or as a separate call, and returns the
-;; losses, the norms, the parameters, the EMA and the optimizer buffers,
-;; all as lists of numbers.
-(define (train-run make-opt fused #!key (max-grad-norm #f) (ema-decay #f) (scales '()) (trace? #f))
+;; losses, the norms (#f for a step that returned none), the parameters,
+;; the EMA and the optimizer buffers, all as lists of numbers.
+(define (train-run make-opt fused #!key (max-grad-norm #f) (grad-norm #f) (ema-decay #f) (scales '())
+                   (trace? #f))
   (let* ((f (make-am-function net-build wrt: '(vars) scalar-output: 'loss trace-with-arguments?: trace?))
          (vars (layer-init net-spec rng: (make-rng 7)))
          (opt (make-opt (tree-leaves (vars-params vars))))
          (tr (make-am-device-trainer f `((vars . ,vars)) opt (host-device) fused-update: fused
-                                     max-grad-norm: max-grad-norm ema-decay: ema-decay
+                                     max-grad-norm: max-grad-norm grad-norm: grad-norm ema-decay: ema-decay
                                      learning-rate-scales: scales))
          (rows '(4 4 2 4))
          (results (map (lambda (r k)
@@ -566,7 +567,7 @@
                        rows (iota (length rows))))
          (st (am-device-trainer-state tr)))
     (list (map (lambda (r) (morph->list-flat (future-value (car r)))) results)
-          (map (lambda (r) (morph->list-flat (future-value (cdr r)))) results)
+          (map (lambda (r) (and (cdr r) (morph->list-flat (future-value (cdr r))))) results)
           (map (lambda (a) (host-values (cdr a))) (device-train-arrays st))
           (map (lambda (e) (morph->list-flat (cdr e))) (device-train-ema-get st))
           (begin (am-device-trainer-sync! tr)
@@ -592,6 +593,22 @@
                (lambda (ps) (make-adamw ps learning-rate: 0.02 weight-decay: 0.1))
                ema-decay: 0.9 trace?: #t))))
 
+(test-group "the norm only with clipping or grad-norm:"
+  (let ((make-opt (lambda (ps) (make-adamw ps learning-rate: 0.02 weight-decay: 0.1))))
+    (for-each
+     (lambda (fused)
+       (let ((label (if fused "the update inside the step" "a separate update"))
+             (without (train-run make-opt fused ema-decay: 0.9))
+             (with (train-run make-opt fused grad-norm: #t ema-decay: 0.9)))
+         (test (sprintf "~a: no norm without them" label) '(#f #f #f #f) (cadr without))
+         (test-assert (sprintf "~a: a norm at each step with grad-norm: #t" label) (every pair? (cadr with)))
+         (test (sprintf "~a: the same losses, parameters, EMA and state either way" label)
+               (cons (car with) (cddr with))
+               (cons (car without) (cddr without)))))
+     '(#f #t))
+    (test-assert "clipping alone returns the norm"
+      (every pair? (cadr (train-run make-opt #t max-grad-norm: 0.5))))))
+
 (test-group "a step function placed by the training state"
   (let* ((f (make-am-function net-build wrt: '(vars) scalar-output: 'loss name: 'net-step))
          (vars (layer-init net-spec rng: (make-rng 8)))
@@ -602,7 +619,7 @@
          (old (cdr (car (device-train-arrays st)))))
     (let-values (((outs norm completion) (device-train-step/async! st placed fetch: '(loss))))
       (test "the outputs are the function's own" '(loss y) (map car outs))
-      (test-assert "the norm is a future" (array-future? norm))
+      (test "without clipping or grad-norm:, no norm" #f norm)
       (test-assert "the parameters' old device arrays were consumed" (not (device-array-live? old)))
       (test "the step count advances" 1 (device-train-step-count st))
       (test "the function given has no specialization of its own" 0 (length (am-function-specializations f)))

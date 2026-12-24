@@ -12,8 +12,9 @@
 ;;; update function.  From the parameters, their gradients, the optimizer
 ;;; state and the EMA it computes, in this order:
 ;;;
-;;;   1. the global norm of the gradients, sqrt(sum of g^2 over every
-;;;      element of every gradient), returned as the output grad-norm;
+;;;   1. with max-grad-norm or grad-norm, the global norm of the
+;;;      gradients, sqrt(sum of g^2 over every element of every
+;;;      gradient), returned as the output grad-norm;
 ;;;   2. with max-grad-norm, every gradient scaled by max-grad-norm / norm
 ;;;      when the norm is larger (clip-gradients-by-norm! of
 ;;;      nanograd-training);
@@ -60,7 +61,8 @@
 ;;; make-ssa-function), so that one call computes the loss, the gradients
 ;;; and the new state, and the gradients never leave the program.  Its
 ;;; arguments and outputs for the update are named update/kind/leaf
-;;; (update/m/vars/params/w), update/hyper and update/grad-norm.
+;;; (update/m/vars/params/w), update/hyper and, when the norm is
+;;; computed, update/grad-norm.
 ;;;
 ;;; A device trainer (make-am-device-trainer) runs the whole step of a
 ;;; compiled function (make-am-function) without waiting for the device:
@@ -196,14 +198,15 @@
   ;;   momentum?   SGD or RMSprop with a positive momentum
   ;;   nesterov?   SGD with Nesterov momentum
   ;;   clip?       gradients are clipped by their global norm
+  ;;   norm?       the global norm is computed and returned (always with clip?)
   ;;   ema?        an EMA is kept
   ;;   leaves      ((name dtype factor state-names) ...)
   (define-record-type update-form
-    (make-update-form kind decay? decoupled? momentum? nesterov? clip? ema? leaves)
+    (make-update-form kind decay? decoupled? momentum? nesterov? clip? norm? ema? leaves)
     update-form?
     (kind form-kind) (decay? form-decay?) (decoupled? form-decoupled?)
     (momentum? form-momentum?) (nesterov? form-nesterov?) (clip? form-clip?)
-    (ema? form-ema?) (leaves form-leaves))
+    (norm? form-norm?) (ema? form-ema?) (leaves form-leaves))
 
   ;; The outputs of the update of form, an association list.  (value kind
   ;; leaf) is the array the update reads: kind is "p" (the parameter),
@@ -211,7 +214,7 @@
   ;; ...), each for leaf, the flat name of a trained leaf; or "hyper",
   ;; with leaf #f, for the per-step values.  (out kind leaf) is the name of
   ;; the output of that kind for leaf, and (out "grad-norm" #f) that of
-  ;; the gradients' global norm.
+  ;; the gradients' global norm, an output only when form computes it.
   (define (update-outputs form value out)
       (let* ((arg (lambda (kind leaf) (value kind leaf)))
              (hyper (arg "hyper" #f))
@@ -227,15 +230,16 @@
              ;; backend add them in any order (a device adds them in
              ;; parallel) rather than one after another.
              (sum-squares (lambda (g) (morph-reduce 'sum (morph-reshape (morph* g g) '(-1)))))
-             (total (fold (lambda (g acc) (morph+ acc (sum-squares g)))
-                          (sum-squares (car grads64))
-                          (cdr grads64)))
-             (norm (morph-reshape (morph-sqrt total) '(1)))
+             (norm (and (form-norm? form)
+                        (morph-reshape (morph-sqrt (fold (lambda (g acc) (morph+ acc (sum-squares g)))
+                                                         (sum-squares (car grads64))
+                                                         (cdr grads64)))
+                                       '(1))))
              ;; 2. the scale of the clipped gradients
              (scale (and (form-clip? form)
                          (morph-where (morph> norm max-norm) (morph/ max-norm norm) one))))
-        (cons
-         (cons (out "grad-norm" #f) norm)
+        (append
+         (if norm (list (cons (out "grad-norm" #f) norm)) '())
          (append-map
           (lambda (l g64)
             (let* ((name (car l)) (dt (cadr l)) (factor (caddr l)) (state-names (cadddr l))
@@ -263,7 +267,7 @@
 
   ;; The build procedure of the separate update function of form: its
   ;; arguments and outputs are named kind/leaf (p/vars/params/w), and
-  ;; hyper and grad-norm.
+  ;; hyper and, when computed, grad-norm.
   (define (update-build form)
     (lambda (args)
       (update-outputs form
@@ -398,7 +402,7 @@
     (%device-train-step/async! st placed fetch replace learning-rate ema-decay))
 
   (define (make-device-train-state device params optimizer
-                                   #!key (max-grad-norm #f) (ema-decay #f) (ema-init '())
+                                   #!key (max-grad-norm #f) (grad-norm #f) (ema-decay #f) (ema-init '())
                                    (learning-rate-scales '()) (name 'train-update))
     "A training state on DEVICE for the parameters PARAMS, updated by the
      nanograd optimizer OPTIMIZER (make-sgd, make-adam, make-adamw or
@@ -412,6 +416,9 @@
      for a new optimizer, or a restored state) are copied to DEVICE too.
 
      MAX-GRAD-NORM, when a number, clips the gradients to that global norm.
+     The update computes the gradients' global norm, and returns it, only
+     with MAX-GRAD-NORM or with GRAD-NORM true; otherwise the operations
+     below return #f in its place, and the update does less work.
      EMA-DECAY, when a number, keeps an EMA of the trained parameters,
      starting from copies of them, or from the arrays or tensors of
      EMA-INIT, an association list from flat names.  LEARNING-RATE-SCALES
@@ -427,7 +434,8 @@
            queues one update with GRADS, an association list from flat
            names to device arrays of DEVICE holding every trained leaf's
            gradient (am-function-call/async gives them), and returns the
-           gradients' global norm before clipping as an array future.  It
+           gradients' global norm before clipping as an array future (#f
+           when the state does not compute the norm).  It
            does not wait for the device; the gradients are only read.
            LEARNING-RATE, when given, becomes the optimizer's learning rate
            first; EMA-DECAY replaces the state's EMA decay for this update
@@ -464,7 +472,8 @@
            for the trace of a function traced on its arguments), without
            waiting, and returns three values: F's outputs (device arrays,
            or array futures for the names in FETCH), the gradients' global
-           norm before clipping as an array future, and the completion.
+           norm before clipping as an array future (#f when the state does
+           not compute the norm), and the completion.
            LEARNING-RATE and EMA-DECAY are as for device-train-update!.
            The gradients never leave the device."
     (unless (device? device) (error 'make-device-train-state "the device argument is not a device" device))
@@ -495,7 +504,8 @@
              (momentum (exact->inexact (alist-value rule 'momentum 0.0)))
              (form (make-update-form kind (> decay 0.0) (and (alist-value rule 'decoupled-weight-decay #f) #t)
                                      (> momentum 0.0) (and (alist-value rule 'nesterov #f) #t)
-                                     (and max-grad-norm #t) (and ema-decay #t)
+                                     (and max-grad-norm #t) (and (or max-grad-norm grad-norm) #t)
+                                     (and ema-decay #t)
                                      (map (lambda (l) (list (car l) (tensor-dtype (cdr l))
                                                             (leaf-factor learning-rate-scales (car l))
                                                             state-names))
@@ -654,19 +664,19 @@
             (unless (any (lambda (e) (eq? (cdr e) g)) step-functions)
               (error 'device-train-step/async! "the bindings were not placed by device-train-place for this training state"))
             (let* ((hyper (begin-step! 'device-train-step/async! learning-rate ema-decay))
-                   (norm-name (step-update-name "grad-norm" #f)))
+                   (norm-name (and (form-norm? form) (step-update-name "grad-norm" #f))))
               (let-values (((outs no-grads completion)
                             (with-device-fusion
                              (lambda ()
                                (am-function-call/async
-                                g placed fetch: (cons norm-name fetch)
+                                g placed fetch: (if norm-name (cons norm-name fetch) fetch)
                                 replace: (append replace arrays (step-arguments hyper)))))))
                 (absorb! outs step-update-name)
-                (let ((update-outs (append (list norm-name)
+                (let ((update-outs (append (if norm-name (list norm-name) '())
                                            (map (lambda (l) (step-update-name "p" (car l))) (form-leaves form))
                                            (map car (cdr (step-arguments hyper))))))
                   (values (remove (lambda (o) (memq (car o) update-outs)) outs)
-                          (cdr (assq norm-name outs))
+                          (and norm-name (cdr (assq norm-name outs)))
                           completion))))))
 
         (define (update! grads learning-rate ema-decay)
@@ -687,9 +697,10 @@
                          trained))))
             (let-values (((outs no-grads completion)
                           (with-device-fusion
-                           (lambda () (ssa-function-call/async update-fn bindings fetch: '(grad-norm))))))
+                           (lambda () (ssa-function-call/async update-fn bindings
+                                                               fetch: (if (form-norm? form) '(grad-norm) '()))))))
               (absorb! outs (lambda (kind n) (prefixed kind n)))
-              (cdr (assq 'grad-norm outs)))))
+              (and (form-norm? form) (cdr (assq 'grad-norm outs))))))
 
         (define (sync! params? optimizer?)
           (when params?
@@ -751,8 +762,8 @@
     (%am-device-trainer-step! tr batch fetch keep learning-rate))
 
   (define (make-am-device-trainer f params optimizer device
-                                  #!key (max-grad-norm #f) (ema-decay #f) (learning-rate-scales '())
-                                  (fused-update #t))
+                                  #!key (max-grad-norm #f) (grad-norm #f) (ema-decay #f)
+                                  (learning-rate-scales '()) (fused-update #t))
     "A trainer of the compiled function F (make-am-function, with a scalar
      output and the parameters in its wrt) on DEVICE, with the parameters
      PARAMS (an association list from argument names to tensors or
@@ -765,7 +776,8 @@
      and updates the state with the gradients, and returns two values:
      an association list holding the scalar output and the outputs in
      FETCH as array futures and the outputs in KEEP as device arrays, and
-     the gradients' global norm as an array future.  The step does not
+     the gradients' global norm as an array future (#f unless
+     MAX-GRAD-NORM or GRAD-NORM asks for the norm).  The step does not
      wait for the device; the other outputs and the gradients give their
      memory back for the next step.  When F is traced on its arguments
      (trace-with-arguments?), the first step with new argument shapes
@@ -790,7 +802,8 @@
       (unless loss
         (error 'make-am-device-trainer "the function names no scalar output (scalar-output:) to minimize"))
       (let ((st (make-device-train-state device params optimizer max-grad-norm: max-grad-norm
-                                         ema-decay: ema-decay learning-rate-scales: learning-rate-scales))
+                                         grad-norm: grad-norm ema-decay: ema-decay
+                                         learning-rate-scales: learning-rate-scales))
             (placed #f))
         (object
          ((am-device-trainer? self) #t)
