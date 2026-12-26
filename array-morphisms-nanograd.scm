@@ -80,6 +80,7 @@
    am-function-stats
    am-function-plan-summary
    am-function-prepare!
+   am-function-memory
    am-function-forget!
    am-function->op
 
@@ -2183,6 +2184,21 @@
                              bindings)))
       (call-with-layout f layout grad-names
                         (lambda () (ssa-function-prepare! (am-function-core f) flat)))))
+
+  (define (am-function-memory f bindings)
+    "The memory of the buffer pool of the specialization of F for
+     BINDINGS (as for am-function-call), prepared by a dry trace if it is
+     not yet; see ssa-function-memory.  Returns an association list with
+     bytes, buffers and largest."
+    (let* ((wrt-root? (am-function-wrt-root? f))
+           (layout (map binding-layout bindings))
+           (grad-names (append-map (lambda (b) (binding-grad-names wrt-root? b)) bindings))
+           (flat (append-map (lambda (b)
+                               (map (lambda (l) (cons (car l) (tensor->morphism (cdr l))))
+                                    (binding-leaves b)))
+                             bindings)))
+      (call-with-layout f layout grad-names
+                        (lambda () (ssa-function-memory (am-function-core f) flat)))))
 
   (define (am-function-plan-summary f)
     "A description of the replay plan and buffer pool of F's most recently
