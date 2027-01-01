@@ -607,15 +607,21 @@
             (when ema-d
               (set! emas (map (lambda (e) (cons (car e) (value "ema" (car e)))) emas)))))
 
-        ;; Runs thunk under the fusion policy of the state's device.  On a
-        ;; device other than the host, every element-wise step of the
-        ;; update fuses into the next one, whatever host backends are
-        ;; registered (fusion does not change results).  On the host the
-        ;; usual policy applies: a fused step that no backend runs natively
-        ;; would be slower there.  The policy takes effect when the first
-        ;; call compiles the function.
-        (define (with-device-fusion thunk)
-          (if (host-device? device) (thunk) (parameterize ((segop-fusion 'all)) (thunk))))
+        ;; Runs thunk under the fusion policy of the state's device; the
+        ;; policy takes effect when the first call compiles the function.
+        ;; On a device other than the host, every element-wise step fuses
+        ;; into the next one, whatever host backends are registered
+        ;; (fusion does not change results).  On the host a fused step
+        ;; that no backend runs natively would be slower, so fusion follows
+        ;; the backends: the update function (UPDATE? true) fuses every pair
+        ;; some backend would run natively (policy native), and a step
+        ;; function keeps the usual policy for its loss and gradients while
+        ;; its update part fuses the same way (update-fusion: of
+        ;; make-ssa-function, native by default).
+        (define (with-device-fusion thunk #!optional (update? #f))
+          (cond ((not (host-device? device)) (parameterize ((segop-fusion 'all)) (thunk)))
+                ((and update? (eq? (segop-fusion) #t)) (parameterize ((segop-fusion 'native)) (thunk)))
+                (else (thunk))))
 
         ;; The device array of state entry kind ("m", "ema", ...) of leaf.
         (define (state-array kind leaf)
@@ -698,7 +704,8 @@
             (let-values (((outs no-grads completion)
                           (with-device-fusion
                            (lambda () (ssa-function-call/async update-fn bindings
-                                                               fetch: (if (form-norm? form) '(grad-norm) '()))))))
+                                                               fetch: (if (form-norm? form) '(grad-norm) '())))
+                           #t)))
               (absorb! outs (lambda (kind n) (prefixed kind n)))
               (and (form-norm? form) (cdr (assq 'grad-norm outs))))))
 

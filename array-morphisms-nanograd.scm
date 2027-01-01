@@ -130,7 +130,7 @@
   ;;;; maintains this 1-to-1 correspondence.
   ;;;; ================================================================
 
-  ;; Keyed by (am:var-name mv) — a gensym symbol — rather than the mv
+  ;; Keyed by (am:var-name mv) (gensym symbol) rather than the mv
   ;; record itself.  Symbol hashing in CHICKEN is content-based (the name
   ;; string), so the key is stable across minor GC moves.  Keying by the
   ;; record address would break: a minor GC that moves the record changes
